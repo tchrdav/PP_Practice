@@ -1,4 +1,4 @@
-"""Подготавливает кадры сравнения и записывает видео с рамками."""
+"""Подготавливает кадры сравнения и записывает видео с разметкой."""
 
 import errno
 import math
@@ -12,11 +12,15 @@ import numpy as np
 import torch
 
 
-def draw_boxes(frame, boxes, labels, class_names, scores=None, y_offset=0):
+def draw_boxes(
+    frame, boxes, labels, class_names, scores=None, y_offset=0, *,
+    target_points=None,
+):
     """Рисует рамки xyxy на кадре BGR и возвращает число рамок.
 
     Смещение по вертикали возвращает координаты с обрезанного входа
     модели к исходному видео. Для эталонной разметки scores не нужны.
+    target_points задаёт точку A для каждой отображаемой рамки.
     """
     colors = ((45, 55, 240), (65, 215, 75), (245, 145, 55),
               (30, 220, 240), (210, 95, 245))  # Цвета классов в BGR.
@@ -38,8 +42,51 @@ def draw_boxes(frame, boxes, labels, class_names, scores=None, y_offset=0):
         font = cv2.FONT_HERSHEY_SIMPLEX
         cv2.putText(frame, caption, position, font, 0.55, (0, 0, 0), 3)
         cv2.putText(frame, caption, position, font, 0.55, color, 1)
+        if target_points is not None:
+            _draw_target_point(frame, target_points[index], y_offset)
         count += 1
     return count
+
+
+def _draw_target_point(frame, point, y_offset):
+    """Рисует точку A, ограничивая её положение границами кадра."""
+    if point is None:
+        return
+    coords = np.asarray(point, dtype=np.float64)
+    if coords.shape != (2,) or not np.isfinite(coords).all():
+        return
+
+    # Переводим точку в координаты исходного кадра и ограничиваем краем.
+    height, width = frame.shape[:2]
+    x, y = np.clip(coords + (0, y_offset), 0, (width - 1, height - 1))
+    center = (round(x), round(y))
+    cv2.circle(frame, center, 9, (0, 0, 0), -1, cv2.LINE_AA)
+    cv2.circle(frame, center, 6, (0, 255, 255), -1, cv2.LINE_AA)
+
+
+def _draw_predictions(
+    model, image, frame, threshold, y_offset=0, *, include_target=False,
+):
+    """Рисует прошедшие порог рамки и при необходимости точки A."""
+    if include_target:
+        detections, targets = model.decode(*model.raw(image))
+    else:
+        detections, targets = model(image), None
+    rows = detections[0]
+    visible = rows[:, 4] >= threshold
+    points = targets[0, visible].cpu().numpy() if targets is not None else None
+    rows = rows[visible].cpu().numpy()
+    return draw_boxes(
+        frame, rows[:, :4], rows[:, 5], model.class_names, rows[:, 4],
+        y_offset=y_offset, target_points=points,
+    )
+
+
+def _draw_pose_predictions(model, image, frame, threshold, y_offset=0):
+    """Добавляет к рамкам предсказанную точку A."""
+    return _draw_predictions(
+        model, image, frame, threshold, y_offset, include_target=True,
+    )
 
 
 @torch.inference_mode()
@@ -68,7 +115,8 @@ def compare_with_cvat(detector, sample, threshold=0.25):
 
 @torch.inference_mode()
 def write_annotated_video(
-    model, source, destination, threshold=0.25, *, progress=None
+    model, source, destination, threshold=0.25, *, progress=None,
+    render_frame=None,
 ):
     """Записывает MP4 с рамками в размере исходного видео.
 
@@ -76,8 +124,11 @@ def write_annotated_video(
     Частота кадров сохраняется, видео кодируется в H.264.
     Обработчик progress получает число записанных и общее число кадров.
     Если длина видео неизвестна, общее число передаётся как None.
+    render_frame позволяет отрисовать дополнительные выходы модели.
     """
     destination = Path(destination)
+    if render_frame is None:
+        render_frame = _draw_predictions
     device = model.head.grid.device
     _, _, input_height, input_width = model.input_shape
     frames = detections = 0
@@ -129,12 +180,7 @@ def write_annotated_video(
                     device=device, dtype=torch.float32,
                     memory_format=torch.contiguous_format,
                 ).div_(255)
-                result = model(image)[0]
-                visible = result[result[:, 4] >= threshold].cpu().numpy()
-                count = draw_boxes(
-                    frame, visible[:, :4], visible[:, 5], model.class_names,
-                    visible[:, 4], y_offset=top,
-                )
+                count = render_frame(model, image, frame, threshold, top)
                 writer.write(frame)
                 frames += 1
                 detections += count
@@ -154,3 +200,13 @@ def write_annotated_video(
                 raise
             move(temporary, destination)
     return frames, detections
+
+
+def write_pose_video(
+    model, source, destination, threshold=0.25, *, progress=None,
+):
+    """Записывает исходный поток с рамками и жёлтыми точками A."""
+    return write_annotated_video(
+        model, source, destination, threshold, progress=progress,
+        render_frame=_draw_pose_predictions,
+    )

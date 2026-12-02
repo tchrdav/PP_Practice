@@ -228,10 +228,8 @@ def _match(centers, predicted, logits, boxes, labels):
     return torch.cat(indices, dim=1)
 
 
-def detection_loss(
-    head, distances, logits, boxes, labels, *, components=False
-):
-    """Считает суммарные потери и по запросу возвращает их слагаемые."""
+def _detection_terms(head, distances, logits, boxes, labels):
+    """Возвращает потери детекции и назначения для веток геометрии."""
     # Декодирование, назначение и loss считаются в FP32 даже при AMP.
     distances, logits = distances.float(), logits.float()
     centers = head.grid.float() * head.strides.float()
@@ -260,12 +258,29 @@ def detection_loss(
     coordinates = F.smooth_l1_loss(
         chosen / scale, boxes / scale, reduction="none"
     ).mean(dim=-1)
-    regression = ((1 - overlap + coordinates) * foreground).sum() / normalizer
+    box_error = ((1 - overlap + coordinates) * foreground).sum()
+    regression = box_error / normalizer
     box_loss = 2.0 * regression
-    loss = classification + box_loss
+    return classification + box_loss, classification, box_loss, matched
+
+
+def detection_loss(
+    head, distances, logits, boxes, labels, *, components=False,
+):
+    """Считает суммарные потери и по запросу возвращает их слагаемые."""
+    loss, classification, box_loss, _ = _detection_terms(
+        head, distances, logits, boxes, labels,
+    )
     if components:
         return loss, classification.detach(), box_loss.detach()
     return loss
+
+
+def _detection_batch_loss(model, predictions, targets):
+    """Вычисляет три слагаемых потерь обычного детектора."""
+    return detection_loss(
+        model.head, *predictions, *targets, components=True,
+    )
 
 
 def run_epoch(
@@ -277,33 +292,71 @@ def run_epoch(
     Возвращает средние потери. При наличии progress передаёт номер
     батча, число батчей и кадров, длительность и средние потери.
     """
+    return _run_epoch(
+        model, loader, device, amp_dtype, _detection_batch_loss,
+        ("loss", "class_loss", "box_loss"),
+        optimizer=optimizer, scaler=scaler, progress=progress,
+    )
+
+
+def _pose_batch_loss(model, predictions, targets):
+    """Считает потери рамок, классов и размеченных точек A."""
+    distances, logits, points = predictions
+    boxes, labels, expected, valid = targets
+    detection, class_loss, box_loss, matched = _detection_terms(
+        model.head, distances, logits, boxes, labels,
+    )
+    # Координаты A берём из той же позиции сетки, что и рамку.
+    indices = matched.unsqueeze(-1).expand(-1, -1, model.point_parameters)
+    chosen = points.float().gather(1, indices)
+    errors = F.smooth_l1_loss(chosen, expected, reduction="none")
+    # Учитываем только точки с пригодной разметкой.
+    point_error = (errors.mean(dim=-1) * valid).sum()
+    point_loss = point_error / valid.sum().clamp_min(1)
+    return detection + point_loss, class_loss, box_loss, point_loss
+
+
+def run_pose_epoch(
+    model, loader, device, amp_dtype, *, optimizer=None, scaler=None,
+    progress=None,
+):
+    """Выполняет общий цикл эпохи с дополнительной ошибкой точки A."""
+    return _run_epoch(
+        model, loader, device, amp_dtype, _pose_batch_loss,
+        ("loss", "class_loss", "box_loss", "point_loss"),
+        optimizer=optimizer, scaler=scaler, progress=progress,
+    )
+
+
+def _run_epoch(
+    model, loader, device, amp_dtype, loss_function, names, *,
+    optimizer=None, scaler=None, progress=None,
+):
+    """Выполняет общие шаги эпохи для детектора и модели с геометрией."""
     training = optimizer is not None
     model.train(training)
     amp = amp_dtype is not None
-    totals = torch.zeros(3, device=device, dtype=torch.float32)
+    totals = torch.zeros(len(names), device=device, dtype=torch.float32)
     batch_count = len(loader)
     if batch_count == 0:
         raise ValueError("В выборке нет батчей.")
     seen = 0
     started = last_update = perf_counter()
-    for batch, (images, boxes, labels) in enumerate(loader, start=1):
+    for batch, (images, *targets) in enumerate(loader, start=1):
         images = images.to(device, non_blocking=amp).float().div_(255)
-        boxes = boxes.to(device, non_blocking=amp)
-        labels = labels.to(device, non_blocking=amp)
+        targets = [target.to(device, non_blocking=amp) for target in targets]
         with torch.set_grad_enabled(training):
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp):
-                distances, logits = model(images)
-            loss, class_loss, box_loss = detection_loss(
-                model.head, distances, logits, boxes, labels, components=True
-            )
+                predictions = model(images)
+            losses = loss_function(model, predictions, targets)
+            loss = losses[0]
             if training:
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
-        totals += torch.stack((loss.detach(), class_loss, box_loss)) * len(
-            images
-        )
+        detached = torch.stack([term.detach() for term in losses])
+        totals += detached * len(images)
         seen += len(images)
         # Передаём промежуточные данные не чаще раза в две секунды.
         refresh = progress is not None and (
@@ -313,7 +366,7 @@ def run_epoch(
             values = (totals / seen).tolist()
             if not all(map(math.isfinite, values)):
                 raise FloatingPointError(f"Неконечные потери в батче {batch}.")
-            stats = dict(zip(("loss", "class_loss", "box_loss"), values))
+            stats = dict(zip(names, values))
             if progress is not None:
                 last_update = perf_counter()
                 elapsed = last_update - started
