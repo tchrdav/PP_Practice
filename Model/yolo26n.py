@@ -280,8 +280,8 @@ class _OneToOne(nn.Module):
             scores, 2
         ).transpose(1, 2)
 
-    def decode(self, distances, logits):
-        """Возвращает лучшие детекции каждого кадра батча."""
+    def _decode_with_anchors(self, distances, logits):
+        """Возвращает детекции и индексы позиций сетки для каждой из них."""
         scores = logits.sigmoid()
 
         # Сначала выбираем позиции, затем лучшие пары «позиция, класс».
@@ -299,7 +299,15 @@ class _OneToOne(nn.Module):
         left, right = selected.chunk(2, dim=2)
         corners = torch.cat((centers - left, centers + right), dim=2)
         corners = corners * self.strides[anchors]
-        return torch.cat((corners, values[..., None], classes[..., None]), 2)
+        detections = torch.cat(
+            (corners, values[..., None], classes[..., None]), dim=2,
+        )
+        return detections, anchors
+
+    def decode(self, distances, logits):
+        """Возвращает лучшие детекции каждого кадра батча."""
+        detections, _ = self._decode_with_anchors(distances, logits)
+        return detections
 
     def forward(self, features):
         """Отбирает кандидатов и возвращает их рамки и классы."""

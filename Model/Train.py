@@ -27,7 +27,7 @@ def _load_inference_weights(weights_path, class_names):
     """Читает новые и прежние файлы с весами для инференса."""
     state = torch.load(weights_path, map_location="cpu", weights_only=True)
     _check_class_names(state, class_names)
-    return state.get("weights", state)
+    return state.get("weights", state.get("model", state))
 
 
 class TrainableYolo26n(Yolo26nRings):
@@ -57,16 +57,22 @@ class TrainableYolo26n(Yolo26nRings):
 
     def forward(self, images):
         """Обрабатывает батч RGB и возвращает предсказания до Top-K."""
+        return self.raw(images)
+
+    def raw(self, images):
+        """Возвращает сырые предсказания рамок и классов."""
         return self.head.raw(self._features(images))
 
     @torch.no_grad()
     def initialize_from_best(self, weights_path):
-        """Восстанавливает обучаемую модель из весов для инференса.
-
-        Свёртки уже содержат вклад BatchNorm. Нормализация начинает
-        с тождественного преобразования в режиме инференса.
-        """
+        """Восстанавливает обучаемую модель из весов для инференса."""
         weights = _load_inference_weights(weights_path, self.class_names)
+        self._load_fused_weights(weights)
+
+    @torch.no_grad()
+    def _load_fused_weights(self, weights):
+        """Разворачивает слитые свёртки с тождественным BatchNorm."""
+        weights = dict(weights)
         for name, block in self.named_modules():
             if not isinstance(block, _Conv):
                 continue
@@ -110,6 +116,73 @@ class TrainableYolo26n(Yolo26nRings):
                 conv.train(block.training)
                 norm.train(block.training)
         return weights
+
+
+def _point_coordinates(boxes, points):
+    """Переводит точки A из долей рамки в пиксели входного кадра."""
+    starts = boxes[..., :2]
+    sizes = (boxes[..., 2:] - starts).clamp_min(1e-3)
+    return starts + points * sizes
+
+
+class PoseYolo26n(TrainableYolo26n):
+    """Предсказывает рамку, класс кольца и целевую точку A.
+
+    Ветка Pose использует карты P3, P4 и P5. Для каждой позиции
+    она выдаёт две координаты относительно рамки. При декодировании
+    точку переводим в пиксели и сопоставляем с выбранной рамкой.
+    """
+
+    point_parameters = 2  # Координаты Ax и Ay.
+
+    def __init__(self, class_names):
+        super().__init__(class_names)
+        # На всех масштабах точки предсказываются по тем же признакам.
+        self.pose_heads = nn.ModuleList(
+            nn.Sequential(
+                nn.Conv2d(channels, 24, 1),
+                nn.SiLU(),
+                nn.Conv2d(24, 24, 3, padding=1, groups=24),
+                nn.SiLU(),
+                nn.Conv2d(24, self.point_parameters, 1),
+            )
+            for channels in (64, 128, 256)
+        )
+        # Начальное приближение — точка ближе к нижней стороне рамки.
+        with torch.no_grad():
+            for output in self.pose_heads:
+                output[-1].weight.mul_(0.1)
+                output[-1].bias.copy_(torch.tensor((0.5, 0.8)))
+
+    def raw(self, images):
+        """Возвращает сырые рамки, логиты классов и координаты точек."""
+        features = self._features(images)
+        distances, logits = self.head.raw(features)
+        points = torch.cat([
+            head(feature).flatten(2)
+            for head, feature in zip(self.pose_heads, features)
+        ], dim=2).transpose(1, 2)
+        return distances, logits, points
+
+    def decode(self, distances, logits, points):
+        """Привязывает точки A к тем же кандидатам, что и рамки."""
+        detections, anchors = self.head._decode_with_anchors(
+            distances.float(), logits.float(),
+        )
+        indices = anchors.unsqueeze(-1).expand(-1, -1, self.point_parameters)
+        chosen = points.float().gather(1, indices)
+        return detections, _point_coordinates(detections[..., :4], chosen)
+
+    @torch.no_grad()
+    def initialize_from_best(self, weights_path):
+        """Загружает веса Pose или переносит общие слои детектора."""
+        weights = _load_inference_weights(weights_path, self.class_names)
+        if not any(name.startswith("pose_heads.") for name in weights):
+            weights.update({
+                name: value for name, value in self.state_dict().items()
+                if name.startswith("pose_heads.")
+            })
+        self._load_fused_weights(weights)
 
 
 def _iou(first, second):
@@ -359,6 +432,17 @@ def load_inference_model(weights_path, device, *, class_names):
     weights = _load_inference_weights(weights_path, class_names)
     model = Yolo26nRings(class_names)
     model.load_state_dict(weights, strict=True)
+    return model.to(device).eval()
+
+
+def load_pose_model(weights_path, device, *, class_names):
+    """Загружает веса лучшей эпохи или состояние Pose из чекпоинта."""
+    weights = _load_inference_weights(weights_path, class_names)
+    model = PoseYolo26n(class_names)
+    if "stem.0.conv.weight" in weights:
+        model._load_fused_weights(weights)
+    else:
+        model.load_state_dict(weights, strict=True)
     return model.to(device).eval()
 
 
