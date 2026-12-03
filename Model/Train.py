@@ -488,15 +488,28 @@ def load_inference_model(weights_path, device, *, class_names):
     return model.to(device).eval()
 
 
-def load_pose_model(weights_path, device, *, class_names):
-    """Загружает веса лучшей эпохи или состояние Pose из чекпоинта."""
+def load_pose_model(weights_path, device, *, class_names, fuse=False):
+    """Загружает веса Pose с возможностью объединить свёртки и BatchNorm."""
     weights = _load_inference_weights(weights_path, class_names)
     model = PoseYolo26n(class_names)
-    if "stem.0.conv.weight" in weights:
+    fused_weights = "stem.0.conv.weight" in weights
+    if fused_weights and not fuse:
         model._load_fused_weights(weights)
-    else:
+    elif not fused_weights:
         model.load_state_dict(weights, strict=True)
-    return model.to(device).eval()
+
+    model.eval()
+    if fuse:
+        model.float()
+        for block in model.modules():
+            if isinstance(block, _Conv):
+                conv, norm = block.conv
+                block.conv = conv if fused_weights else fuse_conv_bn_eval(
+                    conv, norm,
+                )
+        if fused_weights:
+            model.load_state_dict(weights, strict=True)
+    return model.to(device)
 
 
 @torch.inference_mode()

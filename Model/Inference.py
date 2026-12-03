@@ -100,6 +100,51 @@ def _predict_rows(model, image, threshold, *, include_target):
     return rows[visible].cpu().numpy(), points
 
 
+@torch.inference_mode()
+def make_pose_frame_predictor(model):
+    """Создаёт предиктор CUDA Graph или возвращает None без захвата."""
+    device = model.head.grid.device
+    if device.type != "cuda":
+        return None
+
+    try:
+        with torch.cuda.device(device):
+            static_input = torch.zeros(
+                model.input_shape, device=device, dtype=torch.float32,
+            )
+            current = torch.cuda.current_stream(device)
+            warmup = torch.cuda.Stream(device=device)
+            warmup.wait_stream(current)
+            # Прогреваем операции CUDA на отдельном потоке перед захватом.
+            with torch.cuda.stream(warmup):
+                for _ in range(4):
+                    model.decode(*model.raw(static_input))
+            current.wait_stream(warmup)
+            current.synchronize()
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                detections, points = model.decode(*model.raw(static_input))
+                packed = torch.cat((detections[0], points[0]), dim=1)
+            graph.replay()
+            current.synchronize()
+    except RuntimeError:
+        return None
+
+    @torch.inference_mode()
+    def predict(image, threshold):
+        with torch.cuda.device(model.head.grid.device):
+            static_input.copy_(image)
+            graph.replay()
+            values = packed.cpu().numpy()
+
+        # Один массив фиксированной формы передаём на CPU и фильтруем.
+        visible = values[values[:, 4] >= threshold]
+        return visible[:, :6], visible[:, 6:]
+
+    return predict
+
+
 def _draw_predictions(
     model, image, frame, threshold, y_offset=0, *, include_target=False,
 ):
@@ -131,11 +176,18 @@ def _video_tensor(frame, device):
 
 
 @torch.inference_mode()
-def annotate_pose_frame(model, frame, threshold=0.25) -> list[FrameDetection]:
+def annotate_pose_frame(
+    model, frame, threshold=0.25, *, predictor=None,
+) -> list[FrameDetection]:
     """Наносит рамки и точки A и возвращает список нарисованных объектов."""
     prepared, layout = prepare_input_frame(frame, model.input_shape[2:])
     image = _video_tensor(prepared, model.head.grid.device)
-    rows, points = _predict_rows(model, image, threshold, include_target=True)
+    if predictor is None:
+        rows, points = _predict_rows(
+            model, image, threshold, include_target=True,
+        )
+    else:
+        rows, points = predictor(image, threshold)
     scaled_w, scaled_h, dx, dy = layout
     height, width = frame.shape[:2]
     scale = (scaled_w / width, scaled_h / height)

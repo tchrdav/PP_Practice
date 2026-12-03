@@ -23,6 +23,7 @@ class SimulatorApp:
     def __init__(self, root):
         self.root = root
         self.model = None  # Сеть для обработки кадров видео.
+        self.pose_predictor = None  # Быстрый прогон графа CUDA.
         self.video_file = tk.StringVar(root)
         self.model_file = tk.StringVar(root)
         self.status = tk.StringVar(root, "Выберите файл модели Pose.")
@@ -32,6 +33,7 @@ class SimulatorApp:
         self.photo = None  # Tkinter хранит только имя изображения.
         self.video_job = None  # Запланированное чтение кадра.
         self.frame_period = 1 / 30  # Запасной интервал между кадрами.
+        self.frame_deadline = 0.0  # Время показа следующего кадра.
         if DEFAULT_VIDEO.is_file():
             self.video_file.set(str(DEFAULT_VIDEO))
             self.video_status.set("Видео готово к воспроизведению.")
@@ -143,6 +145,7 @@ class SimulatorApp:
             else:
                 self.frame_period = 1 / 30
         self.video_status.set("Воспроизведение")
+        self.frame_deadline = perf_counter()
         self.read_video_frame()
         self.update_video_buttons()
 
@@ -174,7 +177,11 @@ class SimulatorApp:
             messagebox.showerror("Детекция", str(error), parent=self.root)
             return
         self.render_video_frame()
-        remaining = self.frame_period - (perf_counter() - started)
+        # Ведём показ по часам ролика, чтобы не накапливать задержку Tk.
+        self.frame_deadline = max(
+            self.frame_deadline + self.frame_period, started,
+        )
+        remaining = self.frame_deadline - perf_counter()
         delay_ms = max(1, round(remaining * 1000))
         self.video_job = self.root.after(delay_ms, self.read_video_frame)
 
@@ -186,16 +193,15 @@ class SimulatorApp:
 
             detections = annotate_pose_frame(
                 self.model, frame, threshold=CONFIDENCE_THRESHOLD,
+                predictor=self.pose_predictor,
             )
         self.update_detection_table(detections)
 
     def update_detection_table(self, detections):
         """Выводит класс, уверенность и координаты точки A в видео."""
         table = self.detection_table
-        previous = table.get_children()
-        if previous:
-            table.delete(*previous)
-        for detection in detections:
+        rows = table.get_children()
+        for index, detection in enumerate(detections):
             confidence = (
                 f"{detection.score:.1%}" if detection.score is not None else ""
             )
@@ -203,9 +209,14 @@ class SimulatorApp:
                 f"{detection.point[0]}, {detection.point[1]}"
                 if detection.point is not None else ""
             )
-            table.insert(
-                "", "end", values=(detection.class_name, confidence, position),
-            )
+            values = (detection.class_name, confidence, position)
+            # Обновляем существующие строки без пересоздания всей таблицы.
+            if index < len(rows):
+                table.item(rows[index], values=values)
+            else:
+                table.insert("", "end", values=values)
+        if len(rows) > len(detections):
+            table.delete(*rows[len(detections):])
 
     def render_video_frame(self, _event=None):
         """Вписывает кадр OpenCV в панель и показывает его средствами Tk."""
@@ -222,9 +233,16 @@ class SimulatorApp:
         interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
         resized = cv2.resize(self.frame, size, interpolation=interpolation)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-        self.photo = ImageTk.PhotoImage(Image.fromarray(rgb), master=self.root)
-        self.video_canvas.coords(self.video_image, width / 2, height / 2)
-        self.video_canvas.itemconfigure(self.video_image, image=self.photo)
+        image = Image.fromarray(rgb)
+        # У каждого размера панели свой буфер Tk. Обновляем его на месте.
+        photo = self.photo
+        if photo is None or (photo.width(), photo.height()) != size:
+            self.photo = ImageTk.PhotoImage(image, master=self.root)
+            self.video_canvas.itemconfigure(self.video_image, image=self.photo)
+        else:
+            photo.paste(image)
+        if _event is not None or self.photo is not photo:
+            self.video_canvas.coords(self.video_image, width / 2, height / 2)
 
     def pause_video(self):
         """Оставляет текущий кадр и позицию чтения до нажатия «Пуск»."""
@@ -285,13 +303,17 @@ class SimulatorApp:
             import torch
 
             from Model.cvat_dataset import load_class_names
+            from Model.Inference import make_pose_frame_predictor
             from Model.Train import load_pose_model
 
             class_names = load_class_names(PROJECT_DIR / "dataset")
             device = torch.device(
                 "cuda:0" if torch.cuda.is_available() else "cpu",
             )
-            model = load_pose_model(path, device, class_names=class_names)
+            model = load_pose_model(
+                path, device, class_names=class_names, fuse=True,
+            )
+            pose_predictor = make_pose_frame_predictor(model)
         except Exception as error:
             self.status.set(f"Не удалось загрузить {path.name}.")
             messagebox.showerror(
@@ -300,8 +322,10 @@ class SimulatorApp:
             return
 
         self.model = model
+        self.pose_predictor = pose_predictor
         self.model_file.set(str(path))
-        self.status.set(f"Модель загружена — {path.name} ({device})")
+        mode = f"{device}, CUDA Graph" if pose_predictor else str(device)
+        self.status.set(f"Модель загружена — {path.name} ({mode})")
 
 
 def main():
