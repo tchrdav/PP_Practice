@@ -54,6 +54,25 @@ def _image_layout(size, input_size):
     return scaled_w, scaled_h, (out_w - scaled_w) // 2, (out_h - scaled_h) // 2
 
 
+def prepare_input_frame(frame, input_size):
+    """Готовит BGR-кадр и возвращает параметры перевода координат."""
+    out_h, out_w = input_size
+    layout = _image_layout(frame.shape[:2], input_size)
+    scaled_w, scaled_h, dx, dy = layout
+    resized = frame
+    if frame.shape[:2] != (scaled_h, scaled_w):
+        resized = cv2.resize(frame, (scaled_w, scaled_h))
+    if dy == -4:
+        # После масштабирования кадра 16:9 убираем по четыре строки.
+        return resized[4:-4], layout
+    if (scaled_h, scaled_w) == input_size:
+        return resized, layout
+    # Дополняем кадр полями, сохраняя его пропорции.
+    prepared = np.full((out_h, out_w, 3), 114, dtype=np.uint8)
+    prepared[dy:dy + scaled_h, dx:dx + scaled_w] = resized
+    return prepared, layout
+
+
 def _transform_boxes(objects, size, layout, input_size):
     """Переводит рамки в пиксели входа и отмечает видимые объекты."""
     height, width = size
@@ -126,17 +145,7 @@ class CvatDataset(Dataset):
         image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
         if image is None or image.shape[:2] != size:
             raise ValueError(f"Размер изображения отличается от CVAT — {path}")
-        out_h, out_w = self.input_size
-        layout = _image_layout(size, self.input_size)
-        scaled_w, scaled_h, dx, dy = layout
-        resized = cv2.resize(image, (scaled_w, scaled_h))
-        if dy == -4:
-            # Обрезаем по четыре строки после масштабирования кадра 16:9.
-            image = resized[4:-4]
-        else:
-            # Кадр другого формата дополняем полями без искажения пропорций.
-            image = np.full((out_h, out_w, 3), 114, dtype=np.uint8)
-            image[dy:dy + scaled_h, dx:dx + scaled_w] = resized
+        image, layout = prepare_input_frame(image, self.input_size)
 
         boxes, labels, keep = _transform_boxes(
             objects, size, layout, self.input_size,

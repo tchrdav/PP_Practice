@@ -1,4 +1,4 @@
-"""Окно симулятора видеопотока с загрузкой весов YOLO26n Pose."""
+"""Воспроизводит видео и показывает детекции YOLO26n Pose."""
 
 import math
 import tkinter as tk
@@ -14,14 +14,15 @@ PROJECT_DIR = Path(__file__).resolve().parent  # Каталог исходник
 DATA_DIR = PROJECT_DIR / "data"  # Исходное видео и веса.
 DEFAULT_VIDEO = DATA_DIR / "Fly_by_01.mp4"  # Ролик по умолчанию.
 DEFAULT_MODEL = DATA_DIR / "pose" / "yolo26n_pose_best.pt"
+CONFIDENCE_THRESHOLD = 0.25  # Минимальная уверенность детекции.
 
 
 class SimulatorApp:
-    """Показывает видео и хранит подготовленную модель Pose."""
+    """Показывает кадры и объекты, найденные моделью Pose."""
 
     def __init__(self, root):
         self.root = root
-        self.model = None  # Загруженная сеть для будущего инференса.
+        self.model = None  # Сеть для обработки кадров видео.
         self.video_file = tk.StringVar(root)
         self.model_file = tk.StringVar(root)
         self.status = tk.StringVar(root, "Выберите файл модели Pose.")
@@ -94,6 +95,7 @@ class SimulatorApp:
             table.heading(key, text=title)
             table.column(key, width=width, anchor="center")
         table.pack(fill="both", expand=True)
+        self.detection_table = table
         panels.add(detections_panel, weight=2)
 
         ttk.Label(layout, textvariable=self.status).grid(
@@ -162,10 +164,48 @@ class SimulatorApp:
             self.update_video_buttons()
             return
         self.frame = frame
+        try:
+            self.annotate_current_frame(frame)
+        except (RuntimeError, ValueError, cv2.error) as error:
+            self.update_detection_table([])
+            self.render_video_frame()
+            self.video_status.set("Ошибка детекции. Видео приостановлено.")
+            self.update_video_buttons()
+            messagebox.showerror("Детекция", str(error), parent=self.root)
+            return
         self.render_video_frame()
         remaining = self.frame_period - (perf_counter() - started)
         delay_ms = max(1, round(remaining * 1000))
         self.video_job = self.root.after(delay_ms, self.read_video_frame)
+
+    def annotate_current_frame(self, frame):
+        """Наносит прогноз модели и обновляет список для этого кадра."""
+        detections = []
+        if self.model is not None:
+            from Model.Inference import annotate_pose_frame
+
+            detections = annotate_pose_frame(
+                self.model, frame, threshold=CONFIDENCE_THRESHOLD,
+            )
+        self.update_detection_table(detections)
+
+    def update_detection_table(self, detections):
+        """Выводит класс, уверенность и координаты точки A в видео."""
+        table = self.detection_table
+        previous = table.get_children()
+        if previous:
+            table.delete(*previous)
+        for detection in detections:
+            confidence = (
+                f"{detection.score:.1%}" if detection.score is not None else ""
+            )
+            position = (
+                f"{detection.point[0]}, {detection.point[1]}"
+                if detection.point is not None else ""
+            )
+            table.insert(
+                "", "end", values=(detection.class_name, confidence, position),
+            )
 
     def render_video_frame(self, _event=None):
         """Вписывает кадр OpenCV в панель и показывает его средствами Tk."""
@@ -203,6 +243,7 @@ class SimulatorApp:
         self.frame = None
         self.video_canvas.itemconfigure(self.video_image, image="")
         self.photo = None
+        self.update_detection_table([])
         self.video_status.set(
             "Видео готово к воспроизведению."
             if self.video_file.get() else "Выберите видео."
