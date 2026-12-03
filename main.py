@@ -1,8 +1,13 @@
 """Окно симулятора видеопотока с загрузкой весов YOLO26n Pose."""
 
+import math
 import tkinter as tk
 from pathlib import Path
+from time import perf_counter
 from tkinter import filedialog, messagebox, ttk
+
+import cv2
+from PIL import Image, ImageTk
 
 
 PROJECT_DIR = Path(__file__).resolve().parent  # Каталог исходников.
@@ -12,7 +17,7 @@ DEFAULT_MODEL = DATA_DIR / "pose" / "yolo26n_pose_best.pt"
 
 
 class SimulatorApp:
-    """Хранит выбранные файлы и подготовленную модель Pose."""
+    """Показывает видео и хранит подготовленную модель Pose."""
 
     def __init__(self, root):
         self.root = root
@@ -20,12 +25,20 @@ class SimulatorApp:
         self.video_file = tk.StringVar(root)
         self.model_file = tk.StringVar(root)
         self.status = tk.StringVar(root, "Выберите файл модели Pose.")
+        self.video_status = tk.StringVar(root, "Выберите видео.")
+        self.capture = None  # Декодер открытого видео OpenCV.
+        self.frame = None  # Последний кадр для показа при паузе.
+        self.photo = None  # Tkinter хранит только имя изображения.
+        self.video_job = None  # Запланированное чтение кадра.
+        self.frame_period = 1 / 30  # Запасной интервал между кадрами.
         if DEFAULT_VIDEO.is_file():
             self.video_file.set(str(DEFAULT_VIDEO))
+            self.video_status.set("Видео готово к воспроизведению.")
 
         root.title("Симулятор детекции колец")
         root.geometry("1000x600")
         root.minsize(740, 420)
+        root.protocol("WM_DELETE_WINDOW", self.close)
 
         layout = ttk.Frame(root, padding=12)
         layout.pack(fill="both", expand=True)
@@ -40,10 +53,30 @@ class SimulatorApp:
         panels.grid(row=2, column=0, columnspan=3, sticky="nsew", pady=10)
 
         video_panel = ttk.Labelframe(panels, text="Видео", padding=6)
-        # Пустая область, в которой будут отображаться кадры.
-        tk.Frame(video_panel, background="#20242a").pack(
-            fill="both", expand=True,
+        self.video_canvas = tk.Canvas(
+            video_panel, background="#20242a", highlightthickness=0,
         )
+        self.video_canvas.pack(fill="both", expand=True)
+        self.video_image = self.video_canvas.create_image(0, 0)
+        self.video_canvas.bind("<Configure>", self.render_video_frame)
+
+        controls = ttk.Frame(video_panel, padding=(0, 8, 0, 0))
+        controls.pack(fill="x")
+        self.play_button = ttk.Button(
+            controls, text="Пуск", command=self.play_video,
+        )
+        self.pause_button = ttk.Button(
+            controls, text="Пауза", command=self.pause_video,
+        )
+        self.stop_button = ttk.Button(
+            controls, text="Стоп", command=self.stop_video,
+        )
+        for button in (self.play_button, self.pause_button, self.stop_button):
+            button.pack(side="left", padx=(0, 6))
+        ttk.Label(video_panel, textvariable=self.video_status).pack(
+            anchor="w", pady=(4, 0),
+        )
+        self.update_video_buttons()
         panels.add(video_panel, weight=3)
 
         detections_panel = ttk.Labelframe(
@@ -81,7 +114,7 @@ class SimulatorApp:
         )
 
     def choose_video(self):
-        """Запоминает путь к выбранному ролику."""
+        """Выбирает ролик и сбрасывает позицию воспроизведения."""
         path = filedialog.askopenfilename(
             parent=self.root, title="Выберите видео",
             initialdir=DATA_DIR,
@@ -89,6 +122,109 @@ class SimulatorApp:
         )
         if path:
             self.video_file.set(path)
+            self.stop_video()
+
+    def play_video(self):
+        """Открывает выбранный ролик или продолжает его после паузы."""
+        if self.video_job is not None or not self.video_file.get():
+            return
+        if self.capture is None:
+            capture = cv2.VideoCapture(self.video_file.get())
+            if not capture.isOpened():
+                capture.release()
+                self.video_status.set("Не удалось открыть видео.")
+                return
+            self.capture = capture
+            fps = capture.get(cv2.CAP_PROP_FPS)
+            if math.isfinite(fps) and fps > 0:
+                self.frame_period = 1 / fps
+            else:
+                self.frame_period = 1 / 30
+        self.video_status.set("Воспроизведение")
+        self.read_video_frame()
+        self.update_video_buttons()
+
+    def read_video_frame(self):
+        """Читает кадр и планирует следующий по частоте исходного видео."""
+        self.video_job = None
+        capture = self.capture
+        if capture is None:
+            return
+        started = perf_counter()
+        ok, frame = capture.read()
+        if not ok:
+            capture.release()
+            self.capture = None
+            message = "Видео завершено." if self.frame is not None else (
+                "Не удалось прочитать кадр."
+            )
+            self.video_status.set(message)
+            self.update_video_buttons()
+            return
+        self.frame = frame
+        self.render_video_frame()
+        remaining = self.frame_period - (perf_counter() - started)
+        delay_ms = max(1, round(remaining * 1000))
+        self.video_job = self.root.after(delay_ms, self.read_video_frame)
+
+    def render_video_frame(self, _event=None):
+        """Вписывает кадр OpenCV в панель и показывает его средствами Tk."""
+        if self.frame is None:
+            return
+        width = self.video_canvas.winfo_width()
+        height = self.video_canvas.winfo_height()
+        frame_height, frame_width = self.frame.shape[:2]
+        scale = min(width / frame_width, height / frame_height)
+        size = (
+            max(1, round(frame_width * scale)),
+            max(1, round(frame_height * scale)),
+        )
+        interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+        resized = cv2.resize(self.frame, size, interpolation=interpolation)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        self.photo = ImageTk.PhotoImage(Image.fromarray(rgb), master=self.root)
+        self.video_canvas.coords(self.video_image, width / 2, height / 2)
+        self.video_canvas.itemconfigure(self.video_image, image=self.photo)
+
+    def pause_video(self):
+        """Оставляет текущий кадр и позицию чтения до нажатия «Пуск»."""
+        if self.video_job is not None:
+            self.root.after_cancel(self.video_job)
+            self.video_job = None
+            self.video_status.set("Пауза")
+            self.update_video_buttons()
+
+    def stop_video(self):
+        """Останавливает чтение и возвращает воспроизведение к началу."""
+        self.pause_video()
+        if self.capture is not None:
+            self.capture.release()
+            self.capture = None
+        self.frame = None
+        self.video_canvas.itemconfigure(self.video_image, image="")
+        self.photo = None
+        self.video_status.set(
+            "Видео готово к воспроизведению."
+            if self.video_file.get() else "Выберите видео."
+        )
+        self.update_video_buttons()
+
+    def update_video_buttons(self):
+        """Включает только доступные команды воспроизведения."""
+        playing = self.video_job is not None
+        self.play_button.state(
+            ["!disabled"] if self.video_file.get() and not playing
+            else ["disabled"],
+        )
+        self.pause_button.state(["!disabled"] if playing else ["disabled"])
+        self.stop_button.state(
+            ["!disabled"] if self.frame is not None else ["disabled"],
+        )
+
+    def close(self):
+        """Освобождает файл и завершает работу окна."""
+        self.stop_video()
+        self.root.destroy()
 
     def choose_model(self):
         """Загружает выбранные веса Pose."""
