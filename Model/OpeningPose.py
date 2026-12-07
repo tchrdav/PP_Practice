@@ -160,8 +160,7 @@ def save_opening_best(model, path, *, epoch, val_loss):
     path = Path(path).resolve(); path.parent.mkdir(parents=True, exist_ok=True)
     _save_checkpoint(dict(weights=model.inference_weights(), class_names=model.class_names,
                           epoch=int(epoch), val_loss=float(val_loss),
-                          keypoint_names=POINT_NAMES,
-                          dataset_sha256=getattr(model, 'dataset_sha256', None)), path)
+                          keypoint_names=POINT_NAMES), path)
 
 
 def load_opening_model(path, device, *, class_names, fuse=False):
@@ -214,6 +213,7 @@ def evaluate_opening_pose(path, loader, device, threshold=0.25, *, class_names,
         raise ValueError('Нужны конечные неотрицательные допуски.')
     model = load_opening_model(path, device, class_names=class_names)
     records = []; boundary_errors = []; center_errors = []; window_errors = []
+    keypoint_errors = [[] for _ in POINT_NAMES]
     observations = [[] for _ in class_names]; totals = np.zeros(len(class_names), int)
     predicted_count = hits = image_index = 0
     ellipse_eligible = ellipse_valid = 0
@@ -252,6 +252,9 @@ def evaluate_opening_pose(path, loader, device, threshold=0.25, *, class_names,
                     error[usable] = np.linalg.norm(predicted_points[usable] - reference[usable], axis=1)
                 for k in np.flatnonzero(valid[:6]):boundary_errors.append([error[k], error[k] / diagonal])
                 if valid[6]:center_errors.append([error[6], error[6] / diagonal])
+                # В знаменатель каждой точки входят все её пригодные эталоны, включая пропуски.
+                for k in np.flatnonzero(valid):
+                    keypoint_errors[k].append([error[k], error[k] / diagonal])
                 gt_ellipse = valid[:6].sum() >= 5
                 if gt_ellipse:
                     ellipse_eligible += 1
@@ -272,14 +275,27 @@ def evaluate_opening_pose(path, loader, device, threshold=0.25, *, class_names,
                     boundary_mean_error_px=float(finite.mean()) if len(finite) else None))
             image_index += 1
         if progress is not None:progress(image_index, len(dataset))
-    aps = []
-    for rows, total in zip(observations, totals):
-        if not total:continue
+    aps = []; per_class = []; detection_curves = []
+    recall_grid = np.linspace(0, 1, 101)
+    for class_name, rows, total in zip(class_names, observations, totals):
         rows = sorted(rows, key=lambda row: row[0], reverse=True)
+        scores = np.asarray([r[0] for r in rows], float)
         correct = np.asarray([r[1] for r in rows], float)
-        recall = correct.cumsum() / total
-        precision = correct.cumsum() / np.arange(1, len(correct)+1)
-        aps.append(np.mean([precision[recall >= t].max(initial=0) for t in np.linspace(0, 1, 101)]))
+        interpolated = None
+        if total:
+            recall = correct.cumsum() / total
+            precision = correct.cumsum() / np.arange(1, len(correct)+1)
+            interpolated = np.array([precision[recall >= t].max(initial=0) for t in recall_grid])
+            aps.append(float(interpolated.mean()))
+        selected = scores >= threshold
+        class_hits = int(correct[selected].sum())
+        class_predictions = int(selected.sum())
+        per_class.append(dict(class_name=class_name, objects=int(total), TP=class_hits,
+            FP=class_predictions-class_hits, FN=int(total)-class_hits,
+            Precision=class_hits/max(class_predictions, 1), Recall=class_hits/max(int(total), 1),
+            AP50=float(interpolated.mean()) if interpolated is not None else None))
+        detection_curves.append(dict(class_name=class_name, recall=recall_grid.tolist(),
+            precision=interpolated.tolist() if interpolated is not None else None))
     boundary, pck, conditional = _point_metrics(boundary_errors, len(boundary_errors), tolerances)
     center, center_pck, _ = _point_metrics(center_errors, len(center_errors), tolerances)
     metrics = dict(frames=image_index,objects=int(totals.sum()),threshold=threshold,point_threshold=point_threshold,
@@ -290,7 +306,13 @@ def evaluate_opening_pose(path, loader, device, threshold=0.25, *, class_names,
     curve = dict(tolerances=tolerances.tolist(),boundary_PCK_all=pck,boundary_PCK_matched=conditional,
                  center_PCK_all=center_pck,
                  window_PCK_all=[float(np.mean(np.asarray(window_errors) <= t)) if window_errors else None for t in tolerances])
-    return dict(metrics=metrics,curve=curve,records=records)
+    per_keypoint = []
+    for index, (name, errors) in enumerate(zip(POINT_NAMES, keypoint_errors)):
+        summary, point_pck, _ = _point_metrics(errors, len(errors), tolerances)
+        per_keypoint.append(dict(name=name, label='C' if index == 6 else str(index+1),
+                                 **summary, PCK_all=point_pck))
+    return dict(metrics=metrics, curve=curve, records=records,
+                per_class=per_class, detection_curves=detection_curves, per_keypoint=per_keypoint)
 
 
 def draw_opening_points(frame, points, usable=None, *, y_offset=0):
@@ -312,16 +334,18 @@ def draw_opening_points(frame, points, usable=None, *, y_offset=0):
 
 @torch.inference_mode()
 def compare_opening_sample(model, sample, threshold=.25, point_threshold=.5):
+    from .Inference import draw_boxes
     image, boxes, labels, expected, valid = sample
     rgb=image.permute(1,2,0).numpy();reference=cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR);predicted=reference.copy()
+    draw_boxes(reference, boxes.numpy(), labels.numpy(), model.class_names)
     for box,points,mask in zip(boxes,expected,valid):
         xy=box[:2]+points*(box[2:]-box[:2]);draw_opening_points(reference,xy.numpy(),mask.numpy())
     device=next(model.parameters()).device
     detections,points,confidence=model.decode(*model.raw(image[None].to(device).float().div_(255)))
-    for row,p,c in zip(detections[0].cpu().numpy(),points[0].cpu().numpy(),confidence[0].cpu().numpy()):
-        if row[4]>=threshold:
-            cv2.rectangle(predicted,tuple(np.rint(row[:2]).astype(int)),tuple(np.rint(row[2:4]).astype(int)),(0,180,255),1)
-            draw_opening_points(predicted,p,c>=point_threshold)
+    rows = detections[0].cpu().numpy(); selected = rows[:, 4] >= threshold
+    draw_boxes(predicted, rows[selected, :4], rows[selected, 5], model.class_names, rows[selected, 4])
+    for p,c in zip(points[0].cpu().numpy()[selected],confidence[0].cpu().numpy()[selected]):
+        draw_opening_points(predicted,p,c>=point_threshold)
     return cv2.cvtColor(reference,cv2.COLOR_BGR2RGB),cv2.cvtColor(predicted,cv2.COLOR_BGR2RGB)
 
 
