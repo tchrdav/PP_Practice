@@ -1,4 +1,4 @@
-"""Воспроизводит видео и показывает детекции YOLO26n Pose."""
+"""Воспроизводит видео, показывает точки окна и вычисляет геометрию подлёта."""
 
 import math
 import tkinter as tk
@@ -13,7 +13,7 @@ from PIL import Image, ImageTk
 PROJECT_DIR = Path(__file__).resolve().parent  # Каталог исходников.
 DATA_DIR = PROJECT_DIR / "data"  # Исходное видео и веса.
 DEFAULT_VIDEO = DATA_DIR / "Fly_by_01.mp4"  # Ролик по умолчанию.
-DEFAULT_MODEL = DATA_DIR / "pose" / "yolo26n_pose_best.pt"
+DEFAULT_MODEL = DATA_DIR / "pose" / "yolo26n_opening7_best.pt"
 CONFIDENCE_THRESHOLD = 0.25  # Минимальная уверенность детекции.
 
 
@@ -24,12 +24,18 @@ class SimulatorApp:
         self.root = root
         self.model = None  # Сеть для обработки кадров видео.
         self.pose_predictor = None  # Быстрый прогон графа CUDA.
+        self.opening_model = False  # Семь точек окна либо прежняя модель A.
+        self.calibration = None
+        self.calibration_file = tk.StringVar(root, "Не задана — доступны точки и 2D-окно")
+        self.approach_ratio = tk.StringVar(root, "1.0")
+        self.current_detections = []
         self.video_file = tk.StringVar(root)
         self.model_file = tk.StringVar(root)
         self.status = tk.StringVar(root, "Выберите файл модели Pose.")
         self.video_status = tk.StringVar(root, "Выберите видео.")
         self.capture = None  # Декодер открытого видео OpenCV.
         self.frame = None  # Последний кадр для показа при паузе.
+        self.raw_frame = None  # Кадр без разметки для пересчёта на паузе.
         self.photo = None  # Tkinter хранит только имя изображения.
         self.video_job = None  # Запланированное чтение кадра.
         self.frame_period = 1 / 30  # Запасной интервал между кадрами.
@@ -38,22 +44,35 @@ class SimulatorApp:
             self.video_file.set(str(DEFAULT_VIDEO))
             self.video_status.set("Видео готово к воспроизведению.")
 
-        root.title("Симулятор детекции колец")
-        root.geometry("1000x600")
-        root.minsize(740, 420)
+        root.title("Симулятор обнаружения и геометрии окна пролёта")
+        root.geometry("1260x760")
+        root.minsize(960, 560)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
         layout = ttk.Frame(root, padding=12)
         layout.pack(fill="both", expand=True)
         layout.columnconfigure(1, weight=1)
-        layout.rowconfigure(2, weight=1)
+        layout.rowconfigure(4, weight=1)
         self.add_file_row(layout, 0, "Видео", self.video_file,
                           self.choose_video)
         self.add_file_row(layout, 1, "Модель", self.model_file,
                           self.choose_model)
+        self.add_file_row(layout, 2, "Калибровка", self.calibration_file,
+                          self.choose_calibration)
+        geometry_controls = ttk.Frame(layout)
+        geometry_controls.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        ttk.Label(geometry_controls, text="Удаление точки A, диаметров окна:").pack(side="left")
+        approach_input = ttk.Spinbox(geometry_controls, from_=0.1, to=3.0,
+            increment=0.1, width=6, textvariable=self.approach_ratio,
+            command=self.refresh_annotation)
+        approach_input.pack(side="left", padx=(6, 10))
+        approach_input.bind("<Return>", self.refresh_annotation)
+        approach_input.bind("<FocusOut>", self.refresh_annotation)
+        ttk.Label(geometry_controls,
+            text="A→G — подлёт по нормали; C — прогноз центра, G — центр круга из расчёта").pack(side="left")
 
         panels = ttk.Panedwindow(layout, orient=tk.HORIZONTAL)
-        panels.grid(row=2, column=0, columnspan=3, sticky="nsew", pady=10)
+        panels.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=10)
 
         video_panel = ttk.Labelframe(panels, text="Видео", padding=6)
         self.video_canvas = tk.Canvas(
@@ -85,23 +104,29 @@ class SimulatorApp:
         detections_panel = ttk.Labelframe(
             panels, text="Детекции", padding=6,
         )
-        columns = ("class", "confidence", "point")
+        columns = ("class", "confidence", "point", "boundary", "geometry")
         table = ttk.Treeview(
             detections_panel, columns=columns, show="headings",
         )
         for key, title, width in (
-            ("class", "Кольцо", 90),
-            ("confidence", "Уверенность", 100),
-            ("point", "Точка A (x, y)", 110),
+            ("class", "Кольцо", 65),
+            ("confidence", "Уверенность", 85),
+            ("point", "Центр C (x, y)", 105),
+            ("boundary", "Граница", 65),
+            ("geometry", "Геометрия", 180),
         ):
             table.heading(key, text=title)
             table.column(key, width=width, anchor="center")
         table.pack(fill="both", expand=True)
         self.detection_table = table
+        table.bind("<<TreeviewSelect>>", self.show_detection_details)
+        self.detection_details = tk.StringVar(root, "Выберите кольцо для просмотра точек и расчёта.")
+        ttk.Label(detections_panel, textvariable=self.detection_details,
+                  justify="left", wraplength=485).pack(fill="x", pady=(8, 0))
         panels.add(detections_panel, weight=2)
 
         ttk.Label(layout, textvariable=self.status).grid(
-            row=3, column=0, columnspan=3, sticky="w",
+            row=5, column=0, columnspan=3, sticky="w",
         )
 
     @staticmethod
@@ -166,6 +191,7 @@ class SimulatorApp:
             self.video_status.set(message)
             self.update_video_buttons()
             return
+        self.raw_frame = frame.copy()
         self.frame = frame
         try:
             self.annotate_current_frame(frame)
@@ -189,27 +215,73 @@ class SimulatorApp:
         """Наносит прогноз модели и обновляет список для этого кадра."""
         detections = []
         if self.model is not None:
-            from Model.Inference import annotate_pose_frame
-
-            detections = annotate_pose_frame(
-                self.model, frame, threshold=CONFIDENCE_THRESHOLD,
-                predictor=self.pose_predictor,
-            )
+            if self.opening_model:
+                from Model.OpeningInference import annotate_opening_frame
+                detections = annotate_opening_frame(
+                    self.model, frame, threshold=CONFIDENCE_THRESHOLD,
+                    predictor=self.pose_predictor, calibration=self.calibration,
+                    approach_ratio=self.read_approach_ratio(),
+                )
+            else:
+                from Model.Inference import annotate_pose_frame
+                detections = annotate_pose_frame(
+                    self.model, frame, threshold=CONFIDENCE_THRESHOLD,
+                    predictor=self.pose_predictor,
+                )
         self.update_detection_table(detections)
 
+    def read_approach_ratio(self):
+        """Проверяет пользовательское удаление A от плоскости окна."""
+        try:
+            value = float(self.approach_ratio.get().replace(",", "."))
+        except ValueError:
+            raise ValueError("Введите положительное удаление A в диаметрах окна.") from None
+        if not math.isfinite(value) or not 0 < value <= 100:
+            raise ValueError("Удаление A должно находиться в диапазоне от 0 до 100 диаметров, не включая 0.")
+        return value
+
+    def refresh_annotation(self, _event=None):
+        """Пересчитывает показанный кадр без повторного наложения разметки."""
+        try:
+            self.read_approach_ratio()
+            if self.raw_frame is not None:
+                self.frame = self.raw_frame.copy()
+                self.annotate_current_frame(self.frame)
+                self.render_video_frame()
+        except (RuntimeError, ValueError, cv2.error) as error:
+            messagebox.showerror("Геометрия окна", str(error), parent=self.root)
+
+    def choose_calibration(self):
+        """Загружает измеренную K; без неё расчёт ограничен 2D-окном."""
+        path = filedialog.askopenfilename(parent=self.root,
+            title="Выберите калибровку камеры", initialdir=DATA_DIR,
+            filetypes=(("Калибровка JSON", "*.json"),))
+        if not path:
+            return
+        try:
+            from Model.OpeningInference import CameraCalibration
+            calibration = CameraCalibration.load(path)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            messagebox.showerror("Калибровка камеры", str(error), parent=self.root)
+            return
+        self.calibration = calibration
+        self.calibration_file.set(path)
+        self.refresh_annotation()
+
     def update_detection_table(self, detections):
-        """Выводит класс, уверенность и координаты точки A в видео."""
+        """Синхронизирует таблицу с точками и геометрией текущего кадра."""
+        self.current_detections = detections
         table = self.detection_table
         rows = table.get_children()
         for index, detection in enumerate(detections):
             confidence = (
                 f"{detection.score:.1%}" if detection.score is not None else ""
             )
-            position = (
-                f"{detection.point[0]}, {detection.point[1]}"
-                if detection.point is not None else ""
-            )
-            values = (detection.class_name, confidence, position)
+            point = detection.center if self.opening_model else detection.point
+            position = f"{point[0]:.1f}, {point[1]:.1f}" if point is not None else "—"
+            boundary = f"{int(detection.usable[:6].sum())}/6" if self.opening_model else "—"
+            geometry = detection.geometry_status if self.opening_model else "Прежняя модель A"
+            values = (detection.class_name, confidence, position, boundary, geometry)
             # Обновляем существующие строки без пересоздания всей таблицы.
             if index < len(rows):
                 table.item(rows[index], values=values)
@@ -217,6 +289,35 @@ class SimulatorApp:
                 table.insert("", "end", values=values)
         if len(rows) > len(detections):
             table.delete(*rows[len(detections):])
+        self.show_detection_details()
+
+    def show_detection_details(self, _event=None):
+        """Показывает координаты точек, нормаль и A выбранного кольца."""
+        selected = self.detection_table.selection()
+        if not selected:
+            self.detection_details.set("Выберите кольцо для просмотра точек и расчёта.")
+            return
+        index = self.detection_table.index(selected[0])
+        if index >= len(self.current_detections):
+            return
+        detection = self.current_detections[index]
+        if not self.opening_model:
+            self.detection_details.set("Прежняя модель предсказывает одну точку A.")
+            return
+        lines = []
+        for k, (point, usable) in enumerate(zip(detection.points, detection.usable)):
+            label = "C" if k == 6 else str(k + 1)
+            lines.append(f"{label}: ({point[0]:.1f}, {point[1]:.1f})" if usable else f"{label}: нет пригодного прогноза")
+        lines += [detection.geometry_status]
+        for i, candidate in enumerate(detection.candidates, 1):
+            normal = ", ".join(f"{v:.3f}" for v in candidate.normal)
+            center = ", ".join(f"{v:.3f}" for v in candidate.center_3d)
+            entry = ", ".join(f"{v:.3f}" for v in candidate.entry_3d)
+            tilt = math.degrees(math.acos(min(1.0, abs(float(candidate.normal[2])))))
+            lines += [f"Решение {i}: наклон к оси камеры {tilt:.1f}°",
+                      f"Нормаль: ({normal})", f"G: ({center}) {candidate.units}",
+                      f"A: ({entry}) {candidate.units}"]
+        self.detection_details.set("\n".join(lines))
 
     def render_video_frame(self, _event=None):
         """Вписывает кадр OpenCV в панель и показывает его средствами Tk."""
@@ -259,6 +360,7 @@ class SimulatorApp:
             self.capture.release()
             self.capture = None
         self.frame = None
+        self.raw_frame = None
         self.video_canvas.itemconfigure(self.video_image, image="")
         self.photo = None
         self.update_detection_table([])
@@ -310,10 +412,15 @@ class SimulatorApp:
             device = torch.device(
                 "cuda:0" if torch.cuda.is_available() else "cpu",
             )
-            model = load_pose_model(
-                path, device, class_names=class_names, fuse=True,
-            )
-            pose_predictor = make_pose_frame_predictor(model)
+            state = torch.load(path, map_location="cpu", weights_only=True)
+            weights = state.get("weights", state.get("model", state))
+            opening_model = weights.get("pose_heads.0.4.weight", torch.empty(0)).shape[0] == 21
+            if opening_model:
+                from Model.OpeningPose import load_opening_model
+                model = load_opening_model(path, device, class_names=class_names, fuse=True)
+            else:
+                model = load_pose_model(path, device, class_names=class_names, fuse=True)
+            pose_predictor = make_pose_frame_predictor(model, opening=opening_model)
         except Exception as error:
             self.status.set(f"Не удалось загрузить {path.name}.")
             messagebox.showerror(
@@ -322,10 +429,13 @@ class SimulatorApp:
             return
 
         self.model = model
+        self.opening_model = opening_model
         self.pose_predictor = pose_predictor
         self.model_file.set(str(path))
+        self.detection_table.heading("point", text="Центр C (x, y)" if opening_model else "Точка A (x, y)")
         mode = f"{device}, CUDA Graph" if pose_predictor else str(device)
         self.status.set(f"Модель загружена — {path.name} ({mode})")
+        self.refresh_annotation()
 
 
 def main():

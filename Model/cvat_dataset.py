@@ -155,6 +155,27 @@ class CvatDataset(Dataset):
         return image, boxes[keep], labels[keep]
 
 
+def _clip_approach_ray(point, center, limits):
+    """Переносит виртуальную A на границу кадра по лучу C→A."""
+    point = np.asarray(point, dtype=np.float64)
+    center = np.asarray(center, dtype=np.float64)
+    maximum = np.asarray(limits, dtype=np.float64) - 1
+    if center.shape != (2,) or not np.isfinite(center).all():
+        return None
+    if not ((center >= 0) & (center <= maximum)).all():
+        return None
+    direction = point - center
+    fraction = 1.0
+    for axis in range(2):
+        if direction[axis] > 0:
+            fraction = min(fraction, (maximum[axis] - center[axis]) / direction[axis])
+        elif direction[axis] < 0:
+            fraction = min(fraction, -center[axis] / direction[axis])
+    if fraction <= 0:
+        return None
+    return np.clip(center + fraction * direction, 0, maximum).astype(np.float32)
+
+
 def _frame_points(annotations, size, layout, boxes, input_size):
     """Готовит цели A в долях рамки и отмечает пригодные точки."""
     height, width = size
@@ -172,12 +193,25 @@ def _frame_points(annotations, size, layout, boxes, input_size):
         if point.shape != (2,) or not np.isfinite(point).all():
             references.append(None)
             continue
+        source_visible = ((point >= 0) & (point < (width, height))).all()
         point = point * scale + offset
         references.append(point)
         if ann.get("direction_status") == "unverified_2d":
             continue
         if not ((point >= 0) & (point < limits)).all():
-            continue
+            if not source_visible or not (dx < 0 or dy < 0):
+                continue
+            try:
+                center = np.asarray(vector.get("end"), dtype=np.float32)
+            except (TypeError, ValueError):
+                continue
+            if center.shape != (2,) or not np.isfinite(center).all():
+                continue
+            clipped = _clip_approach_ray(point, center * scale + offset, limits)
+            if clipped is None:
+                continue
+            point = clipped
+            references[-1] = point
         # Точка A допустима вне рамки кольца, пока она видна на кадре.
         targets[index] = (point - box[:2]) / (box[2:] - box[:2])
         valid[index] = True
@@ -191,6 +225,14 @@ class PoseDataset(CvatDataset):
         super().__init__(
             root, split, class_names=class_names, input_size=input_size,
         )
+        if any(
+            "keypoints" in ann and "flight_vector" not in ann
+            for frame in self._sample_annotations for ann in frame
+        ):
+            raise ValueError(
+                "В датасете ключевые точки проёма, а PoseDataset ожидает точку A. "
+                "Для этого набора требуется обучение Pose с шестью точками."
+            )
         self._points = []
         for (_, size, boxes), annotations in zip(
             self.samples, self._sample_annotations, strict=True,

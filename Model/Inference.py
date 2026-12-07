@@ -101,7 +101,7 @@ def _predict_rows(model, image, threshold, *, include_target):
 
 
 @torch.inference_mode()
-def make_pose_frame_predictor(model):
+def make_pose_frame_predictor(model, *, opening=False):
     """Создаёт предиктор CUDA Graph или возвращает None без захвата."""
     device = model.head.grid.device
     if device.type != "cuda":
@@ -124,8 +124,13 @@ def make_pose_frame_predictor(model):
 
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                detections, points = model.decode(*model.raw(static_input))
-                packed = torch.cat((detections[0], points[0]), dim=1)
+                outputs = model.decode(*model.raw(static_input))
+                if opening:
+                    detections, points, confidence = outputs
+                    packed = torch.cat((detections[0], points[0].flatten(1), confidence[0]), dim=1)
+                else:
+                    detections, points = outputs
+                    packed = torch.cat((detections[0], points[0]), dim=1)
             graph.replay()
             current.synchronize()
     except RuntimeError:
@@ -140,6 +145,8 @@ def make_pose_frame_predictor(model):
 
         # Один массив фиксированной формы передаём на CPU и фильтруем.
         visible = values[values[:, 4] >= threshold]
+        if opening:
+            return visible[:, :6], visible[:, 6:20].reshape(-1, 7, 2), visible[:, 20:27]
         return visible[:, :6], visible[:, 6:]
 
     return predict
