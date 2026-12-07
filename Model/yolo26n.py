@@ -18,9 +18,12 @@ class _Conv(nn.Module):
     в коэффициенты и смещение свёртки.
     """
 
-    def __init__(self, source, target, kernel=1, stride=1, *, groups=1,
-                 activate=True):
+    def __init__(
+        self, source, target, kernel=1, stride=1, *, groups=1, activate=True
+    ):
         super().__init__()
+        # Дополнение kernel//2 сохраняет размер при нечётном ядре
+        # и шаге 1; stride=2 уменьшает пространственный размер вдвое.
         self.conv = nn.Conv2d(
             source, target, kernel, stride, kernel // 2, groups=groups
         )
@@ -95,10 +98,9 @@ class _Attention(nn.Module):
         self.heads = max(channels // 64, 1)
         self.head_size = channels // self.heads
         self.key_size = self.head_size // 2
-        self.scale = self.key_size ** -0.5
+        self.scale = self.key_size**-0.5
         self.qkv = _Conv(channels, 2 * channels, activate=False)
-        self.pe = _Conv(channels, channels, 3, groups=channels,
-                        activate=False)
+        self.pe = _Conv(channels, channels, 3, groups=channels, activate=False)
         self.proj = _Conv(channels, channels, activate=False)
 
     def forward(self, x):
@@ -109,6 +111,8 @@ class _Attention(nn.Module):
         query, key, value = qkv.split(
             (self.key_size, self.key_size, self.head_size), dim=2
         )
+        # Для каждой головы получается матрица связей [H·W, H·W].
+        # Softmax нормирует вклад всех позиций в новый признак.
         weights = ((query * self.scale).transpose(-2, -1) @ key).softmax(-1)
         attended = (value @ weights.transpose(-2, -1)).reshape_as(x)
         position = self.pe(value.reshape(batch, channels, height, width))
@@ -169,6 +173,8 @@ class _C3k2(nn.Module):
 
     def forward(self, x):
         """Объединяет две группы каналов и уточнение второй группы."""
+        # Первая группа идёт коротким путём, вторая углубляется.
+        # Конкатенация сохраняет и исходные, и уточнённые признаки.
         first, second = self.cv1(x).chunk(2, dim=1)
         third = self.m[0](second)
         return self.cv2(torch.cat((first, second, third), dim=1))
@@ -246,8 +252,9 @@ class _OneToOne(nn.Module):
         channels = (64, 128, 256)
         # В ветке классификации сохраняем 80 скрытых каналов.
         self.one2one_cv2 = nn.ModuleList(
-            nn.Sequential(_Conv(c, 16, 3), _Conv(16, 16, 3),
-                          nn.Conv2d(16, 4, 1))
+            nn.Sequential(
+                _Conv(c, 16, 3), _Conv(16, 16, 3), nn.Conv2d(16, 4, 1)
+            )
             for c in channels
         )
         self.one2one_cv3 = nn.ModuleList(
@@ -265,17 +272,22 @@ class _OneToOne(nn.Module):
             rows = torch.arange(height // stride, dtype=torch.float32)
             cols = torch.arange(width // stride, dtype=torch.float32)
             row, col = torch.meshgrid(rows, cols, indexing="ij")
-            grids.append(torch.stack((col, row), dim=-1).reshape(-1, 2) + .5)
+            grids.append(torch.stack((col, row), dim=-1).reshape(-1, 2) + 0.5)
             strides.append(torch.full((row.numel(), 1), float(stride)))
         self.register_buffer("grid", torch.cat(grids), persistent=False)
         self.register_buffer("strides", torch.cat(strides), persistent=False)
 
     def raw(self, features):
         """Возвращает расстояния и логиты для всех позиций батча."""
-        boxes = [box(x).flatten(2) for box, x in
-                 zip(self.one2one_cv2, features)]
-        scores = [cls(x).flatten(2) for cls, x in
-                  zip(self.one2one_cv3, features)]
+        # Убираем пространственные оси каждой карты в одну ось N.
+        # После объединения масштабов получаются [B, N, 4] расстояний
+        # и [B, N, classes] логитов; порядок N у них одинаковый.
+        boxes = [
+            box(x).flatten(2) for box, x in zip(self.one2one_cv2, features)
+        ]
+        scores = [
+            cls(x).flatten(2) for cls, x in zip(self.one2one_cv3, features)
+        ]
         return torch.cat(boxes, 2).transpose(1, 2), torch.cat(
             scores, 2
         ).transpose(1, 2)
@@ -290,17 +302,23 @@ class _OneToOne(nn.Module):
             1, candidates.unsqueeze(2).expand(-1, -1, self.classes)
         )
         values, indices = selected.flatten(1).topk(self.max_detections)
+        # Индекс в сплющенной таблице делится на число классов:
+        # частное задаёт позицию, остаток — выбранный класс.
+        # Эти anchors также используются для выбора точек Pose.
         anchors = candidates.gather(1, indices // self.classes)
         classes = (indices % self.classes).float()
 
         # Декодируем координаты только для выбранных рамок.
         centers = self.grid[anchors]
         selected = distances.gather(1, anchors.unsqueeze(2).expand(-1, -1, 4))
+        # Первые два расстояния идут влево/вверх, вторые — вправо/вниз.
+        # Умножение на шаг выбранной карты переводит рамку в пиксели.
         left, right = selected.chunk(2, dim=2)
         corners = torch.cat((centers - left, centers + right), dim=2)
         corners = corners * self.strides[anchors]
         detections = torch.cat(
-            (corners, values[..., None], classes[..., None]), dim=2,
+            (corners, values[..., None], classes[..., None]),
+            dim=2,
         )
         return detections, anchors
 
@@ -333,7 +351,9 @@ class Yolo26nRings(nn.Module):
     результатов в ноутбуке.
     """
 
+    # Форма одного нормализованного RGB-кадра: батч, каналы, H, W.
     input_shape = (1, 3, 352, 640)
+    # Это предел кандидатов до порога уверенности, а не число колец.
     max_detections = 300
 
     def __init__(self, class_names):
@@ -343,6 +363,9 @@ class Yolo26nRings(nn.Module):
             self.class_names
         ):
             raise ValueError("Укажите непустой список уникальных классов.")
+        # Нисходящая часть сети уменьшает разрешение и накапливает
+        # признаки. Затем объединение масштабов уточняет положение
+        # небольших объектов с учётом общего контекста изображения.
         self.stem = nn.Sequential(
             _Conv(3, 16, 3, 2),
             _Conv(16, 32, 3, 2),
@@ -368,6 +391,8 @@ class Yolo26nRings(nn.Module):
         self.head = _OneToOne(
             *self.input_shape[2:], len(self.class_names), self.max_detections
         )
+        # Базовый класс предназначен для применения готовых весов.
+        # TrainableYolo26n включает градиенты и режим обучения отдельно.
         self.requires_grad_(False).eval()
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:

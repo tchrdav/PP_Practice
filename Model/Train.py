@@ -41,6 +41,9 @@ class TrainableYolo26n(Yolo26nRings):
 
     def __init__(self, class_names):
         super().__init__(class_names)
+        # BatchNorm вставляется между свёрткой и её активацией.
+        # При обучении он накапливает статистику, при сохранении
+        # объединяется со свёрткой для более быстрого инференса.
         for block in tuple(self.modules()):
             if isinstance(block, _Conv):
                 conv = block.conv
@@ -80,6 +83,9 @@ class TrainableYolo26n(Yolo26nRings):
             prefix = f"{name}.conv."
             for key in ("weight", "bias"):
                 weights[f"{prefix}0.{key}"] = weights.pop(prefix + key)
+            # Для переноса готовых весов BatchNorm сначала задаётся
+            # тождественным: mean=0, var=1, gamma=sqrt(1+eps), beta=0.
+            # В режиме eval это сохраняет выход загруженной свёртки.
             weights[prefix + "1.weight"] = torch.full_like(
                 norm.weight, math.sqrt(1 + norm.eps)
             )
@@ -98,6 +104,8 @@ class TrainableYolo26n(Yolo26nRings):
     @torch.no_grad()
     def inference_weights(self):
         """Возвращает CPU-веса для строгой загрузки в Yolo26nRings."""
+        # Копия на CPU отделена от обучаемых тензоров: файл содержит
+        # только веса для применения сети, без графа градиентов.
         weights = {
             key: value.detach().cpu().clone()
             for key, value in self.state_dict().items()
@@ -118,88 +126,25 @@ class TrainableYolo26n(Yolo26nRings):
         return weights
 
 
-def _point_coordinates(boxes, points):
-    """Переводит точки A из долей рамки в пиксели входного кадра."""
-    starts = boxes[..., :2]
-    sizes = (boxes[..., 2:] - starts).clamp_min(1e-3)
-    return starts + points * sizes
-
-
-class PoseYolo26n(TrainableYolo26n):
-    """Предсказывает рамку, класс кольца и целевую точку A.
-
-    Ветка Pose использует карты P3, P4 и P5. Для каждой позиции
-    она выдаёт две координаты относительно рамки. При декодировании
-    точку переводим в пиксели и сопоставляем с выбранной рамкой.
-    """
-
-    point_parameters = 2  # Координаты Ax и Ay.
-
-    def __init__(self, class_names):
-        super().__init__(class_names)
-        # На всех масштабах точки предсказываются по тем же признакам.
-        self.pose_heads = nn.ModuleList(
-            nn.Sequential(
-                nn.Conv2d(channels, 24, 1),
-                nn.SiLU(),
-                nn.Conv2d(24, 24, 3, padding=1, groups=24),
-                nn.SiLU(),
-                nn.Conv2d(24, self.point_parameters, 1),
-            )
-            for channels in (64, 128, 256)
-        )
-        # Начальное приближение — точка ближе к нижней стороне рамки.
-        with torch.no_grad():
-            for output in self.pose_heads:
-                output[-1].weight.mul_(0.1)
-                output[-1].bias.copy_(torch.tensor((0.5, 0.8)))
-
-    def raw(self, images):
-        """Возвращает сырые рамки, логиты классов и координаты точек."""
-        features = self._features(images)
-        distances, logits = self.head.raw(features)
-        points = torch.cat([
-            head(feature).flatten(2)
-            for head, feature in zip(self.pose_heads, features)
-        ], dim=2).transpose(1, 2)
-        return distances, logits, points
-
-    def decode(self, distances, logits, points):
-        """Привязывает точки A к тем же кандидатам, что и рамки."""
-        detections, anchors = self.head._decode_with_anchors(
-            distances.float(), logits.float(),
-        )
-        indices = anchors.unsqueeze(-1).expand(-1, -1, self.point_parameters)
-        chosen = points.float().gather(1, indices)
-        return detections, _point_coordinates(detections[..., :4], chosen)
-
-    @torch.no_grad()
-    def initialize_from_best(self, weights_path):
-        """Загружает веса Pose или переносит общие слои детектора."""
-        weights = _load_inference_weights(weights_path, self.class_names)
-        if not any(name.startswith("pose_heads.") for name in weights):
-            weights.update({
-                name: value for name, value in self.state_dict().items()
-                if name.startswith("pose_heads.")
-            })
-        self._load_fused_weights(weights)
-
-
 def _iou(first, second):
     """Вычисляет IoU пар рамок xyxy с поддержкой broadcasting."""
+    # IoU — площадь пересечения, делённая на площадь объединения.
+    # Broadcasting позволяет получить матрицу «прогноз × эталон».
     near = torch.maximum(first[..., :2], second[..., :2])
     far = torch.minimum(first[..., 2:], second[..., 2:])
     intersection = (far - near).clamp_min(0).prod(dim=-1)
     area_first = (first[..., 2:] - first[..., :2]).clamp_min(0).prod(dim=-1)
     area_second = (second[..., 2:] - second[..., :2]).clamp_min(0).prod(dim=-1)
     return intersection / (area_first + area_second - intersection).clamp_min(
-        1e-6
+        0.000001
     )
 
 
 @torch.no_grad()
 def _match(centers, predicted, logits, boxes, labels):
     """Назначает каждой рамке одну свободную позицию сетки."""
+    # Назначение выполняется без градиентов отдельно в каждом кадре.
+    # used не позволяет двум эталонным объектам занять одну позицию.
     used = torch.zeros_like(logits[..., 0], dtype=torch.bool)
     indices = []
     for target, label in zip(boxes.unbind(1), labels.unbind(1)):
@@ -214,8 +159,11 @@ def _match(centers, predicted, logits, boxes, labels):
         )
         probability = logits.gather(2, class_index).squeeze(2).sigmoid()
         overlap = _iou(predicted, target[:, None, :])
+        # Выбираем позицию, которая одновременно уверена в классе
+        # и уже даёт рамку с хорошим IoU. Малое добавление ниже
+        # предпочитает центр объекта при близких оценках качества.
         quality = probability.sqrt() * overlap.pow(6)
-        quality += 1e-6 / (1 + delta)
+        quality += 0.000001 / (1 + delta)
         # Для мелких рамок без центра сетки берём ближайшую позицию.
         score = torch.where(
             valid.any(dim=1, keepdim=True),
@@ -232,6 +180,8 @@ def _detection_terms(head, distances, logits, boxes, labels):
     """Возвращает потери детекции и назначения для веток геометрии."""
     # Декодирование, назначение и loss считаются в FP32 даже при AMP.
     distances, logits = distances.float(), logits.float()
+    # Сеть выдаёт расстояния до сторон в единицах шага карты.
+    # Для назначения и IoU переводим центры и стороны в пиксели.
     centers = head.grid.float() * head.strides.float()
     strides = head.strides.float()
     left, right = (distances * strides).chunk(2, dim=-1)
@@ -240,6 +190,8 @@ def _detection_terms(head, distances, logits, boxes, labels):
     foreground = labels >= 0
     normalizer = foreground.sum().clamp_min(1)
 
+    # Положительная цель ставится только назначенной паре
+    # «позиция, класс». Остальные выходы считаются фоном.
     class_targets = torch.zeros_like(logits).flatten(1)
     flat_index = matched * head.classes + labels.clamp_min(0)
     class_targets.scatter_add_(1, flat_index, foreground.float())
@@ -248,6 +200,8 @@ def _detection_terms(head, distances, logits, boxes, labels):
         logits, class_targets, reduction="none"
     )
     probability = logits.sigmoid()
+    # Множитель error² уменьшает вклад уже лёгких примеров.
+    # Разные alpha задают веса положительных и фоновых ответов.
     error = torch.where(class_targets.bool(), 1 - probability, probability)
     alpha = torch.where(class_targets.bool(), 0.25, 0.75)
     classification = (alpha * error.square() * bce).sum() / normalizer
@@ -255,6 +209,8 @@ def _detection_terms(head, distances, logits, boxes, labels):
     chosen = predicted.gather(1, matched.unsqueeze(2).expand(-1, -1, 4))
     overlap = _iou(chosen, boxes)
     scale = strides[matched]
+    # Потеря рамки объединяет несовпадение по IoU с ошибкой сторон.
+    # Деление координат на stride согласует три масштаба карт.
     coordinates = F.smooth_l1_loss(
         chosen / scale, boxes / scale, reduction="none"
     ).mean(dim=-1)
@@ -265,11 +221,21 @@ def _detection_terms(head, distances, logits, boxes, labels):
 
 
 def detection_loss(
-    head, distances, logits, boxes, labels, *, components=False,
+    head,
+    distances,
+    logits,
+    boxes,
+    labels,
+    *,
+    components=False,
 ):
     """Считает суммарные потери и по запросу возвращает их слагаемые."""
     loss, classification, box_loss, _ = _detection_terms(
-        head, distances, logits, boxes, labels,
+        head,
+        distances,
+        logits,
+        boxes,
+        labels,
     )
     if components:
         return loss, classification.detach(), box_loss.detach()
@@ -279,12 +245,21 @@ def detection_loss(
 def _detection_batch_loss(model, predictions, targets):
     """Вычисляет три слагаемых потерь обычного детектора."""
     return detection_loss(
-        model.head, *predictions, *targets, components=True,
+        model.head,
+        *predictions,
+        *targets,
+        components=True,
     )
 
 
 def run_epoch(
-    model, loader, device, amp_dtype, *, optimizer=None, scaler=None,
+    model,
+    loader,
+    device,
+    amp_dtype,
+    *,
+    optimizer=None,
+    scaler=None,
     progress=None,
 ):
     """Выполняет одну эпоху обучения или один проход валидации.
@@ -293,46 +268,33 @@ def run_epoch(
     батча, число батчей и кадров, длительность и средние потери.
     """
     return _run_epoch(
-        model, loader, device, amp_dtype, _detection_batch_loss,
+        model,
+        loader,
+        device,
+        amp_dtype,
+        _detection_batch_loss,
         ("loss", "class_loss", "box_loss"),
-        optimizer=optimizer, scaler=scaler, progress=progress,
-    )
-
-
-def _pose_batch_loss(model, predictions, targets):
-    """Считает потери рамок, классов и размеченных точек A."""
-    distances, logits, points = predictions
-    boxes, labels, expected, valid = targets
-    detection, class_loss, box_loss, matched = _detection_terms(
-        model.head, distances, logits, boxes, labels,
-    )
-    # Координаты A берём из той же позиции сетки, что и рамку.
-    indices = matched.unsqueeze(-1).expand(-1, -1, model.point_parameters)
-    chosen = points.float().gather(1, indices)
-    errors = F.smooth_l1_loss(chosen, expected, reduction="none")
-    # Учитываем только точки с пригодной разметкой.
-    point_error = (errors.mean(dim=-1) * valid).sum()
-    point_loss = point_error / valid.sum().clamp_min(1)
-    return detection + point_loss, class_loss, box_loss, point_loss
-
-
-def run_pose_epoch(
-    model, loader, device, amp_dtype, *, optimizer=None, scaler=None,
-    progress=None,
-):
-    """Выполняет общий цикл эпохи с дополнительной ошибкой точки A."""
-    return _run_epoch(
-        model, loader, device, amp_dtype, _pose_batch_loss,
-        ("loss", "class_loss", "box_loss", "point_loss"),
-        optimizer=optimizer, scaler=scaler, progress=progress,
+        optimizer=optimizer,
+        scaler=scaler,
+        progress=progress,
     )
 
 
 def _run_epoch(
-    model, loader, device, amp_dtype, loss_function, names, *,
-    optimizer=None, scaler=None, progress=None,
+    model,
+    loader,
+    device,
+    amp_dtype,
+    loss_function,
+    names,
+    *,
+    optimizer=None,
+    scaler=None,
+    progress=None,
 ):
     """Выполняет общие шаги эпохи для детектора и модели с геометрией."""
+    # Наличие оптимизатора отличает обучение от валидации.
+    # Валидация не меняет веса и статистики BatchNorm.
     training = optimizer is not None
     model.train(training)
     amp = amp_dtype is not None
@@ -346,15 +308,21 @@ def _run_epoch(
         images = images.to(device, non_blocking=amp).float().div_(255)
         targets = [target.to(device, non_blocking=amp) for target in targets]
         with torch.set_grad_enabled(training):
+            # AMP ускоряет прямой проход. Слагаемые потерь переводят
+            # чувствительные вычисления координат и ошибок в FP32.
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp):
                 predictions = model(images)
             losses = loss_function(model, predictions, targets)
             loss = losses[0]
             if training:
+                # Новый батч не должен накапливать градиенты прошлого.
+                # Scaler защищает FP16 от потери слишком малых чисел.
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
+        # Статистику считаем без графа и взвешиваем числом кадров,
+        # чтобы неполный последний батч не получил лишний вес.
         detached = torch.stack([term.detach() for term in losses])
         totals += detached * len(images)
         seen += len(images)
@@ -387,6 +355,8 @@ def _save_checkpoint(state, path):
 def prepare_training(model, device, learning_rate):
     """Настраивает AdamW и смешанную точность для устройства."""
     model.to(device)
+    # Здесь создаётся оптимизатор с начальным шагом. Снижение LR
+    # на плато задаётся планировщиком в ячейке обучения ноутбука.
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     amp_dtype = None
     if device.type == "cuda":
@@ -402,175 +372,92 @@ def prepare_training(model, device, learning_rate):
     return optimizer, scaler, amp_dtype
 
 
-def setup_training(model, device, learning_rate, initial_path=None):
-    """Начинает новый запуск, при необходимости загружая только веса."""
-    loaded_path = None
-    if initial_path is not None:
-        loaded_path = Path(initial_path)
-        if not loaded_path.is_file():
-            raise FileNotFoundError(f"Начальная модель не найдена — {loaded_path}")
-        model.initialize_from_best(loaded_path)
-    optimizer, scaler, amp_dtype = prepare_training(
-        model, device, learning_rate
-    )
-    return optimizer, scaler, amp_dtype, loaded_path
-
-
 def save_best_weights(model, best_path, *, epoch, val_loss):
-    """Записывает лучшие веса без истории и состояния обучения."""
+    """Записывает лучшие веса и сведения о модели в один файл."""
     best_path = Path(best_path).resolve()
     best_path.parent.mkdir(parents=True, exist_ok=True)
-    _save_checkpoint(
-        {
-            "weights": model.inference_weights(),
-            "class_names": model.class_names,
-            "epoch": int(epoch),
-            "val_loss": float(val_loss),
-        },
-        best_path,
+    # Решение, стала ли эпоха лучшей, принимает ноутбук. Функция
+    # только записывает веса и сведения о выбранной эпохе; состояние
+    # оптимизатора и история обучения в файл не включаются.
+    state = dict(
+        weights=model.inference_weights(),
+        class_names=model.class_names,
+        epoch=int(epoch),
+        val_loss=float(val_loss),
     )
+    if hasattr(model, "keypoint_names"):
+        state["keypoint_names"] = model.keypoint_names
+    _save_checkpoint(state, best_path)
 
 
 def load_inference_model(weights_path, device, *, class_names):
-    """Загружает веса лучшей эпохи в детектор для инференса."""
+    """Загружает лучший детектор для обработки изображений."""
     weights = _load_inference_weights(weights_path, class_names)
-    model = Yolo26nRings(class_names)
-    model.load_state_dict(weights, strict=True)
-    return model.to(device).eval()
-
-
-def load_pose_model(weights_path, device, *, class_names, fuse=False):
-    """Загружает веса Pose с возможностью объединить свёртки и BatchNorm."""
-    weights = _load_inference_weights(weights_path, class_names)
-    model = PoseYolo26n(class_names)
-    fused_weights = "stem.0.conv.weight" in weights
-    if fused_weights and not fuse:
-        model._load_fused_weights(weights)
-    elif not fused_weights:
-        model.load_state_dict(weights, strict=True)
-
-    model.eval()
-    if fuse:
-        model.float()
-        for block in model.modules():
-            if isinstance(block, _Conv):
-                conv, norm = block.conv
-                block.conv = conv if fused_weights else fuse_conv_bn_eval(
-                    conv, norm,
-                )
-        if fused_weights:
-            model.load_state_dict(weights, strict=True)
-    return model.to(device)
+    return restore_inference_model(Yolo26nRings(class_names), weights, device)
 
 
 @torch.inference_mode()
-def evaluate(weights_path, loader, device, threshold=0.25, *, class_names,
-             pose=False, details=False, progress=None):
-    """Считает precision, recall и mAP50 на отложенных кадрах.
-
-    AP50 использует все 300 кандидатов на изображение, упорядоченных
-    по уверенности для каждого класса. Precision и recall выводятся
-    для заданного порога уверенности. IoU совпадения равен 0,5.
-    details добавляет показатели классов и интерполированные PR-кривые,
-    сохраняя прежний формат результата при details=False.
-    """
-    if not 0 <= threshold <= 1:
-        raise ValueError("Порог уверенности должен находиться в диапазоне 0–1.")
-    loader_function = load_pose_model if pose else load_inference_model
-    model = loader_function(weights_path, device, class_names=class_names)
-    class_count = len(model.class_names)
-    observations = [[] for _ in range(class_count)]
-    totals = np.zeros(class_count, dtype=np.int64)
+def evaluate(
+    weights_path,
+    loader,
+    device,
+    threshold=0.25,
+    *,
+    class_names,
+    details=False,
+    progress=None,
+):
+    """Оценивает рамки; details добавляет таблицу классов и PR-кривые."""
+    model = load_inference_model(weights_path, device, class_names=class_names)
+    # Для AP сохраняются все кандидаты с их уверенностью и признаком
+    # совпадения. Порог отображения не должен обрезать PR-кривую.
+    observations = [[] for _ in class_names]
+    totals = np.zeros(len(class_names), dtype=np.int64)
     count = 0
-    for images, boxes, labels, *_ in loader:
+    for images, boxes, labels in loader:
         images = images.to(device).float().div_(255)
-        detections = model.head(model._features(images)).cpu()
+        predicted_batch = model.head(model._features(images)).cpu()
         count += len(images)
         for predicted, target_boxes, target_labels in zip(
-            detections, boxes, labels
+            predicted_batch, boxes, labels
         ):
             valid = target_labels >= 0
-            target_boxes = target_boxes[valid]
-            target_labels = target_labels[valid]
-            totals += np.bincount(target_labels.numpy(), minlength=class_count)
-            classes = predicted[:, 5].long()
-            matched = np.zeros(len(predicted), dtype=np.bool_)
-            if len(target_labels):
-                same_class = classes[:, None] == target_labels
-                overlaps = (
-                    _iou(predicted[:, None, :4], target_boxes) * same_class
-                ).numpy()
-                for index in np.flatnonzero(overlaps.max(axis=1) >= 0.5):
-                    best = overlaps[index].argmax()
-                    if overlaps[index, best] >= 0.5:
-                        matched[index] = True
-                        overlaps[:, best] = 0.0
-            for label, score, hit in zip(
-                classes.tolist(), predicted[:, 4].tolist(), matched.tolist()
-            ):
-                observations[label].append((score, hit))
+            target_boxes, target_labels = (
+                target_boxes[valid],
+                target_labels[valid],
+            )
+            totals += np.bincount(
+                target_labels.numpy(), minlength=len(class_names)
+            )
+            matches = _match_detections(predicted, target_boxes, target_labels)
+            for row, target in zip(predicted, matches):
+                observations[int(row[5])].append((float(row[4]), target >= 0))
         if progress is not None:
             progress(count, len(loader.dataset))
-
-    aps, predicted_count, hits = [], 0, 0
-    per_class, curves = [], []
-    recall_grid = np.linspace(0, 1, 101)
-    for class_name, rows, total in zip(model.class_names, observations, totals):
-        if rows:
-            scores, correct = np.array(
-                sorted(rows, key=lambda row: row[0], reverse=True)
-            ).T
-        else:
-            scores, correct = np.empty(0), np.empty(0)
-        selected = scores >= threshold
-        class_count = int(selected.sum())
-        class_hits = int(correct[selected].sum())
-        predicted_count += class_count
-        hits += class_hits
-        interpolated = None
-        if total:
-            recall = correct.cumsum() / total
-            precision = correct.cumsum() / np.arange(1, len(correct) + 1)
-            interpolated = np.array([
-                precision[recall >= value].max(initial=0)
-                for value in recall_grid
-            ])
-            aps.append(float(interpolated.mean()))
-        if details:
-            per_class.append({
-                "class_name": class_name, "objects": int(total),
-                "TP": class_hits, "FP": class_count - class_hits,
-                "FN": int(total) - class_hits,
-                "Precision": class_hits / max(class_count, 1),
-                "Recall": class_hits / max(int(total), 1),
-                "AP50": float(interpolated.mean()) if interpolated is not None else None,
-            })
-            curves.append({
-                "class_name": class_name,
-                "recall": recall_grid.tolist(),
-                "precision": interpolated.tolist() if interpolated is not None else None,
-            })
+    overall, per_class, curves = summarize_detections(
+        observations, totals, class_names, threshold
+    )
     metrics = {
         "Кадры": count,
         "Объекты": int(totals.sum()),
         "Порог": threshold,
-        "Precision": hits / max(predicted_count, 1),
-        "Recall": hits / max(totals.sum(), 1),
-        "mAP50": float(np.mean(aps)) if aps else 0.0,
+        **{name: overall[name] for name in ("Precision", "Recall", "mAP50")},
     }
     if not details:
         return metrics
-    metrics.update(TP=hits, FP=predicted_count - hits, FN=int(totals.sum()) - hits)
-    return {"metrics": metrics, "per_class": per_class, "curves": curves}
+    metrics.update({name: overall[name] for name in ("TP", "FP", "FN")})
+    return dict(metrics=metrics, per_class=per_class, curves=curves)
 
 
-def _pose_matches(predicted, boxes, labels, overlap_threshold=0.5):
+def _match_detections(predicted, boxes, labels, overlap_threshold=0.5):
     """Сопоставляет рамки одного класса по уверенности, один к одному."""
     matches = np.full(len(predicted), -1, dtype=np.int64)
     if not len(boxes) or not len(predicted):
         return matches
     overlaps = _iou(predicted[:, None, :4], boxes).numpy()
     overlaps *= (predicted[:, 5:6].long() == labels).numpy()
+    # Сначала сопоставляются самые уверенные прогнозы того же класса.
+    # Один эталон может дать только одно верное обнаружение.
     order = np.argsort(-predicted[:, 4].numpy(), kind="stable")
     for index in order:
         best = int(overlaps[index].argmax())
@@ -580,183 +467,96 @@ def _pose_matches(predicted, boxes, labels, overlap_threshold=0.5):
     return matches
 
 
-def _pose_point_summary(records, tolerances):
-    """Разделяет ошибку найденных A и сквозной PCK с учётом пропусков."""
-    found = [row for row in records if row["matched"]]
-    count = len(records)
-
-    def aggregate(key, operation=np.mean):
-        return float(operation([row[key] for row in found])) if found else None
-
-    def accuracy(key, denominator):
-        if not denominator:
-            return [None for _ in tolerances]
-        return [sum(row[key] <= tolerance for row in found) / denominator
-                for tolerance in tolerances]
-
-    pck = accuracy("error_relative", count)
-    conditional = accuracy("error_relative", len(found))
-    center = accuracy("center_error_relative", count)
-    errors = [row["error_px"] for row in found]
-    return {
-        "A_eligible": count,
-        "A_matched": len(found),
-        "A_missed": count - len(found),
-        "A_MAE_px": aggregate("error_px"),
-        "A_median_px": aggregate("error_px", np.median),
-        "A_P95_px": float(np.percentile(errors, 95)) if errors else None,
-        "A_MAE_source_px": aggregate("error_source_px"),
-        "A_MAE_relative": aggregate("error_relative"),
-        "center_MAE_relative": aggregate("center_error_relative"),
-    }, {
-        "tolerances": list(map(float, tolerances)),
-        "PCK_all": pck,
-        "PCK_matched": conditional,
-        "center_PCK_all": center,
-    }
+def restore_inference_model(model, weights, device, *, fuse=False):
+    """Загружает веса; при инференсе объединяет Conv и BatchNorm."""
+    # Обучаемый вариант содержит Conv+BatchNorm, сохранённые веса
+    # могут содержать уже объединённую Conv. Подстраиваем структуру
+    # под файл; fuse=True убирает BatchNorm из рабочего инференса.
+    if hasattr(model, "_load_fused_weights"):
+        fused_weights = "stem.0.conv.weight" in weights
+        if fused_weights and not fuse:
+            model._load_fused_weights(weights)
+        elif not fused_weights:
+            model.load_state_dict(weights, strict=True)
+        model.eval()
+        if fuse:
+            for block in model.modules():
+                if isinstance(block, _Conv):
+                    conv, norm = block.conv
+                    block.conv = (
+                        conv
+                        if fused_weights
+                        else fuse_conv_bn_eval(conv, norm)
+                    )
+            if fused_weights:
+                model.load_state_dict(weights, strict=True)
+    else:
+        model.load_state_dict(weights, strict=True)
+    return model.to(device).eval()
 
 
-@torch.inference_mode()
-def evaluate_pose(
-    weights_path, loader, device, threshold=0.25, *, class_names,
-    point_tolerances=(0.02, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50),
-    progress=None,
-):
-    """Оценивает обнаружение и точку A готовой Pose без обучения.
-
-    Пиксельная ошибка относится к входу сети; отдельно возвращается ошибка
-    в исходном изображении. Относительная ошибка нормируется диагональю
-    эталонной рамки на входе. Для сопоставления нужны совпадение класса,
-    IoU >= 0,5 и уверенность >= threshold. Пропуски входят в сквозной PCK.
-
-    C берётся только из разметки для диагностики стороны и длины A–C.
-    Направление не оценивается при |A–C| < 5 пикселей входа. Это диагностика
-    двумерных аннотаций, а не проверка пространственной безопасности.
-    """
-    from torch.utils.data import SequentialSampler
-    from .cvat_dataset import _image_layout, _transform_boxes
-
-    tolerances = tuple(float(value) for value in point_tolerances)
-    if not tolerances or any(not math.isfinite(t) or t < 0 for t in tolerances):
-        raise ValueError("Допуски A должны быть конечными неотрицательными числами.")
-    if not 0 <= threshold <= 1:
-        raise ValueError("Порог уверенности должен быть от 0 до 1.")
-    if not isinstance(loader.sampler, SequentialSampler):
-        raise ValueError("Оценивайте Pose с shuffle=False, как в val и test.")
-    dataset = loader.dataset
-    if not hasattr(dataset, "reference_geometry"):
-        raise ValueError("Для оценки A требуется PoseDataset (pose=True).")
-
-    # Детекция считается тем же кодом, что и в базовом ноутбуке.
-    detection = evaluate(
-        weights_path, loader, device, threshold, class_names=class_names,
-        pose=True,
-    )
-    model = load_pose_model(weights_path, device, class_names=class_names)
-    records = []
-    image_index = 0
-    predicted_count = true_positives = object_count = 0
-    for images, boxes, labels, _, valid_points in loader:
-        inputs = images.to(device).float().div_(255)
-        predicted, predicted_points = model.decode(*model.raw(inputs))
-        predicted = predicted.cpu()
-        predicted_points = predicted_points.cpu()
-        if not torch.isfinite(predicted).all() or not torch.isfinite(predicted_points).all():
-            raise FloatingPointError("Модель выдала неконечные координаты или оценки.")
-        for batch_index, predictions in enumerate(predicted):
-            present = labels[batch_index] >= 0
-            target_boxes = boxes[batch_index][present]
-            target_labels = labels[batch_index][present]
-            matches = _pose_matches(predictions, target_boxes, target_labels)
-            selected = predictions[:, 4].numpy() >= threshold
-            object_count += len(target_boxes)
-            predicted_count += int(selected.sum())
-            true_positives += int(((matches >= 0) & selected).sum())
-
-            path, source_size, original_boxes = dataset.samples[image_index]
-            layout = _image_layout(source_size, dataset.input_size)
-            _, _, keep = _transform_boxes(
-                original_boxes, source_size, layout, dataset.input_size,
+def summarize_detections(observations, totals, class_names, threshold):
+    """Общие Precision, Recall, AP50 и PR-кривые для детектора и Pose."""
+    # AP50 усредняет интерполированную Precision на 101 уровне Recall.
+    # IoU=0.5 уже применён при сопоставлении прогнозов с эталонами.
+    recall_grid = np.linspace(0, 1, 101)
+    per_class, curves, average_precisions = [], [], []
+    hits = predictions = 0
+    for name, rows, total in zip(class_names, observations, totals):
+        rows = sorted(rows, key=lambda row: row[0], reverse=True)
+        scores = np.asarray([row[0] for row in rows], dtype=float)
+        correct = np.asarray([row[1] for row in rows], dtype=float)
+        # Precision/Recall/TP/FP/FN относятся к выбранному порогу;
+        # AP ниже использует полный упорядоченный список кандидатов.
+        selected = scores >= threshold
+        class_hits = int(correct[selected].sum())
+        class_predictions = int(selected.sum())
+        hits += class_hits
+        predictions += class_predictions
+        interpolated = None
+        if total:
+            recall = correct.cumsum() / total
+            precision = correct.cumsum() / np.arange(1, len(correct) + 1)
+            # Оболочка Precision заменяет повторные поиски максимума
+            # для каждого уровня Recall.
+            envelope = np.maximum.accumulate(precision[::-1])[::-1]
+            indices = np.searchsorted(recall, recall_grid, side="left")
+            available = indices < len(envelope)
+            interpolated = np.zeros(len(recall_grid))
+            interpolated[available] = envelope[indices[available]]
+            average_precisions.append(float(interpolated.mean()))
+        per_class.append(
+            dict(
+                class_name=name,
+                objects=int(total),
+                TP=class_hits,
+                FP=class_predictions - class_hits,
+                FN=int(total) - class_hits,
+                Precision=class_hits / max(class_predictions, 1),
+                Recall=class_hits / max(int(total), 1),
+                AP50=float(interpolated.mean())
+                if interpolated is not None
+                else None,
             )
-            annotations = [ann for ann, visible in zip(
-                dataset._sample_annotations[image_index], keep, strict=True,
-            ) if visible]
-            references = dataset.reference_geometry(image_index)
-            scale = np.array((layout[0] / source_size[1], layout[1] / source_size[0]))
-            offset = np.array(layout[2:])
-            for target, (ann, reference) in enumerate(zip(
-                annotations, references, strict=True,
-            )):
-                if not bool(valid_points[batch_index, target]):
-                    continue
-                candidates = np.flatnonzero((matches == target) & selected)
-                reference = np.asarray(reference, dtype=float)
-                row = {
-                    "sample_index": image_index,
-                    "annotation_id": ann.get("id"),
-                    "image": path.relative_to(dataset.root).as_posix(),
-                    "color": class_names[int(target_labels[target])],
-                    "direction_status": ann.get("direction_status"),
-                    "pose_source": ann.get("pose_source"),
-                    "reference_A": reference.tolist(),
-                    "reference_box": target_boxes[target].tolist(),
-                    "matched": bool(len(candidates)),
-                    "reference_C": None,
-                }
-                center = (ann.get("flight_vector") or {}).get("end")
-                if center is not None:
-                    center = np.asarray(center, dtype=float)
-                    if center.shape == (2,) and np.isfinite(center).all():
-                        row["reference_C"] = (center * scale + offset).tolist()
-                if len(candidates):
-                    index = int(candidates[0])
-                    point = predicted_points[batch_index, index].numpy().astype(float)
-                    predicted_box = predictions[index, :4].numpy().astype(float)
-                    box_center = (predicted_box[:2] + predicted_box[2:]) / 2
-                    target_box = target_boxes[target].numpy()
-                    diagonal = max(float(np.linalg.norm(target_box[2:] - target_box[:2])), 1e-8)
-                    delta = point - reference
-                    row.update({
-                        "predicted_A": point.tolist(),
-                        "predicted_box": predicted_box.tolist(),
-                        "score": float(predictions[index, 4]),
-                        "error_px": float(np.linalg.norm(delta)),
-                        "error_source_px": float(np.linalg.norm(delta / scale)),
-                        "error_relative": float(np.linalg.norm(delta) / diagonal),
-                        "center_error_relative": float(np.linalg.norm(box_center - reference) / diagonal),
-                        "wrong_side_2d": None,
-                        "direction_error_deg": None,
-                        "distance_ratio_AC": None,
-                    })
-                    if row["reference_C"] is not None:
-                        center = np.asarray(row["reference_C"])
-                        expected_direction = reference - center
-                        actual_direction = point - center
-                        expected_length = float(np.linalg.norm(expected_direction))
-                        actual_length = float(np.linalg.norm(actual_direction))
-                        if expected_length >= 5:
-                            row["distance_ratio_AC"] = actual_length / expected_length
-                            if actual_length > 1e-8:
-                                cosine = float(np.dot(expected_direction, actual_direction) /
-                                               (expected_length * actual_length))
-                                row["wrong_side_2d"] = cosine < 0
-                                row["direction_error_deg"] = math.degrees(math.acos(np.clip(cosine, -1, 1)))
-                records.append(row)
-            image_index += 1
-        if progress is not None:
-            progress(image_index, len(dataset))
-
-    # Проверка согласованности сопоставления с прежним расчётом детекции.
-    if abs(detection["Precision"] - true_positives / max(predicted_count, 1)) > 1e-10:
-        raise RuntimeError("Расчёты сопоставления рамок расходятся.")
-    if abs(detection["Recall"] - true_positives / max(object_count, 1)) > 1e-10:
-        raise RuntimeError("Расчёты пропусков рамок расходятся.")
-    summary, curve = _pose_point_summary(records, tolerances)
-    metrics = {
-        **detection,
-        "TP": true_positives,
-        "FP": predicted_count - true_positives,
-        "FN": object_count - true_positives,
-        **summary,
-    }
-    return {"metrics": metrics, "curve": curve, "records": records}
+        )
+        curves.append(
+            dict(
+                class_name=name,
+                recall=recall_grid.tolist(),
+                precision=interpolated.tolist()
+                if interpolated is not None
+                else None,
+            )
+        )
+    total = int(np.sum(totals))
+    metrics = dict(
+        Precision=hits / max(predictions, 1),
+        Recall=hits / max(total, 1),
+        mAP50=float(np.mean(average_precisions))
+        if average_precisions
+        else 0.0,
+        TP=hits,
+        FP=predictions - hits,
+        FN=total - hits,
+    )
+    return metrics, per_class, curves
