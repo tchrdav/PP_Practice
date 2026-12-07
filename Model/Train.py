@@ -464,13 +464,18 @@ def load_pose_model(weights_path, device, *, class_names, fuse=False):
 
 
 @torch.inference_mode()
-def evaluate(weights_path, loader, device, threshold=0.25, *, class_names, pose=False):
+def evaluate(weights_path, loader, device, threshold=0.25, *, class_names,
+             pose=False, details=False, progress=None):
     """Считает precision, recall и mAP50 на отложенных кадрах.
 
     AP50 использует все 300 кандидатов на изображение, упорядоченных
     по уверенности для каждого класса. Precision и recall выводятся
     для заданного порога уверенности. IoU совпадения равен 0,5.
+    details добавляет показатели классов и интерполированные PR-кривые,
+    сохраняя прежний формат результата при details=False.
     """
+    if not 0 <= threshold <= 1:
+        raise ValueError("Порог уверенности должен находиться в диапазоне 0–1.")
     loader_function = load_pose_model if pose else load_inference_model
     model = loader_function(weights_path, device, class_names=class_names)
     class_count = len(model.class_names)
@@ -504,10 +509,13 @@ def evaluate(weights_path, loader, device, threshold=0.25, *, class_names, pose=
                 classes.tolist(), predicted[:, 4].tolist(), matched.tolist()
             ):
                 observations[label].append((score, hit))
+        if progress is not None:
+            progress(count, len(loader.dataset))
 
     aps, predicted_count, hits = [], 0, 0
+    per_class, curves = [], []
     recall_grid = np.linspace(0, 1, 101)
-    for rows, total in zip(observations, totals):
+    for class_name, rows, total in zip(model.class_names, observations, totals):
         if rows:
             scores, correct = np.array(
                 sorted(rows, key=lambda row: row[0], reverse=True)
@@ -515,16 +523,34 @@ def evaluate(weights_path, loader, device, threshold=0.25, *, class_names, pose=
         else:
             scores, correct = np.empty(0), np.empty(0)
         selected = scores >= threshold
-        predicted_count += int(selected.sum())
-        hits += int(correct[selected].sum())
+        class_count = int(selected.sum())
+        class_hits = int(correct[selected].sum())
+        predicted_count += class_count
+        hits += class_hits
+        interpolated = None
         if total:
             recall = correct.cumsum() / total
             precision = correct.cumsum() / np.arange(1, len(correct) + 1)
-            aps.append(np.mean([
+            interpolated = np.array([
                 precision[recall >= value].max(initial=0)
                 for value in recall_grid
-            ]))
-    return {
+            ])
+            aps.append(float(interpolated.mean()))
+        if details:
+            per_class.append({
+                "class_name": class_name, "objects": int(total),
+                "TP": class_hits, "FP": class_count - class_hits,
+                "FN": int(total) - class_hits,
+                "Precision": class_hits / max(class_count, 1),
+                "Recall": class_hits / max(int(total), 1),
+                "AP50": float(interpolated.mean()) if interpolated is not None else None,
+            })
+            curves.append({
+                "class_name": class_name,
+                "recall": recall_grid.tolist(),
+                "precision": interpolated.tolist() if interpolated is not None else None,
+            })
+    metrics = {
         "Кадры": count,
         "Объекты": int(totals.sum()),
         "Порог": threshold,
@@ -532,6 +558,10 @@ def evaluate(weights_path, loader, device, threshold=0.25, *, class_names, pose=
         "Recall": hits / max(totals.sum(), 1),
         "mAP50": float(np.mean(aps)) if aps else 0.0,
     }
+    if not details:
+        return metrics
+    metrics.update(TP=hits, FP=predicted_count - hits, FN=int(totals.sum()) - hits)
+    return {"metrics": metrics, "per_class": per_class, "curves": curves}
 
 
 def _pose_matches(predicted, boxes, labels, overlap_threshold=0.5):
