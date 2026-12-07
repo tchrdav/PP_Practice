@@ -1,0 +1,36 @@
+{
+  "model": "opencv_pinhole_5",
+  "image_size": [
+    640,
+    360
+  ],
+  "camera_matrix": [
+    [
+      378.02186831355795,
+      0.0,
+      332.90235256639926
+    ],
+    [
+      0.0,
+      379.08967692987227,
+      179.5468023733583
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "distortion_coefficients": [
+    -0.020251544036479333,
+    0.13726644619147743,
+    0.005023705523889111,
+    -0.001667354397618319,
+    -0.23642269633622026
+  ],
+  "metric_accuracy_verified": false,
+  "camera_model": "GC4653",
+  "calibration_date": "2026-11-05",
+  "ring_diameter_mm": 245.0,
+  "center_choice_margin_px": 2.0
+}
