@@ -29,7 +29,7 @@ from Model.yolo26n import Yolo26nRings
 PROJECT_DIR = Path(__file__).resolve().parent  # Каталог программы.
 DATA_DIR = PROJECT_DIR / "data"  # Видео и обученные модели.
 MODEL_FILE = "yolo26n_pose_best.pt"  # Начальная модель симулятора.
-DEFAULT_VIDEO = DATA_DIR / "Fly_by_01.mp4"  # Начальное видео.
+DEFAULT_VIDEO = DATA_DIR / "Fly_by_02.mp4"  # Начальное видео.
 CAMERA_FILE = PROJECT_DIR / "camera.json"  # Параметры объектива и кольца.
 CONFIDENCE_THRESHOLD = 0.25  # Минимальная уверенность детекции.
 POINT_THRESHOLD = 0.5  # Минимальная пригодность отдельной точки.
@@ -54,17 +54,36 @@ def project_camera(points, matrix, distortion):
     return pixels.reshape(-1, 2)
 
 
-def approach_vectors(points, usable, factor, camera, frame_size):
-    """Восстанавливает круговые плоскости и выбирает вариант по центру C."""
+def frame_camera_matrix(camera, frame_size):
+    """Приводит калибровку к полному или обрезанному кадру платформы."""
     width, height = frame_size
     camera_width, camera_height = camera["image_size"]
-    # Одинаковое изменение масштаба допускается. Для другого кропа
-    # или соотношения сторон нужна соответствующая калибровка.
-    if width * camera_height != height * camera_width:
-        raise ValueError("Пропорции видео отличаются от калибровки камеры.")
     matrix = np.asarray(camera["camera_matrix"], dtype=np.float64).copy()
+    if width * camera_height != height * camera_width:
+        if (camera_width, camera_height) == (
+            640,
+            360,
+        ) and width * 352 == height * 640:
+            # Режим платформы 640×352 — центральная обрезка 640×360.
+            # Убираются четыре строки сверху и снизу. Фокус не меняется,
+            # а начало координат кадра сдвигается относительно калибровки.
+            matrix[1, 2] -= 4
+        else:
+            raise ValueError(
+                "Пропорции видео отличаются от калибровки камеры."
+            )
+    # После обрезки масштаб одинаков по обеим осям: например,
+    # для 1280×704 множитель равен 2, а смещение центра — 8 пикселей.
     matrix[0] *= width / camera_width
-    matrix[1] *= height / camera_height
+    matrix[1] *= width / camera_width
+    return matrix
+
+
+def approach_vectors(points, usable, factor, camera, frame_size):
+    """Восстанавливает круговые плоскости и выбирает вариант по центру C."""
+    width = frame_size[0]
+    camera_width = camera["image_size"][0]
+    matrix = frame_camera_matrix(camera, frame_size)
     distortion = np.asarray(camera["distortion_coefficients"], dtype=float)
     diameter = camera["ring_diameter_mm"]
 
