@@ -1,0 +1,18 @@
+# Рабочая среда: Windows x64, Python 3.14.4.
+# Та же сборка PyTorch с CUDA 12.6, что используется в проекте.
+--extra-index-url https://download.pytorch.org/whl/cu126
+
+# Модели, обработка изображений, графики и экспорт ONNX.
+torch==2.12.1+cu126
+numpy==2.4.6
+opencv-python==5.1.0.95
+Pillow==13.0.0
+matplotlib==3.11.2
+onnx==1.23.2
+tqdm==4.70.1
+
+# Jupyter Notebook, ядро Python и виджеты прогресса.
+notebook==7.6.6
+ipython==9.19.1
+ipykernel==7.4.0
+ipywidgets==8.1.9

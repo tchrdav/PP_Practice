@@ -16,6 +16,7 @@ PP_Practice/
 ├── YOLO26n_Training.ipynb           # Обучение и проверка детектора.
 ├── YOLO26n_Pose_Training.ipynb      # Обучение и проверка модели с точками.
 ├── README.md                       # Данный файл.
+├── requirements.txt                # Версии библиотек проекта.
 ├── Model/
 │   ├── yolo26n.py                  # Архитектура нейросети.
 │   ├── cvat_dataset.py             # Загрузка и подготовка данных.
@@ -32,6 +33,8 @@ PP_Practice/
 │       └── test/                   # Тестовая выборка.
 └── data/                           # Реальные видео, веса и ONNX-модели.
 ```
+
+Версии зависимостей зафиксированы в [requirements.txt](requirements.txt). Рабочая среда проекта — Windows x64 и Python 3.14.4. Файл включает библиотеки симулятора, обучения, экспорта ONNX и Jupyter Notebook. Tkinter относится к стандартной библиотеке Python.
 
 ## Назначение модулей Model
 
